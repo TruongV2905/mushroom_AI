@@ -1,0 +1,8 @@
+# Training & live camera dependencies (install PyTorch CUDA first on NVIDIA GPUs):
+#   .\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# Then install these packages:
+#   .\.venv\Scripts\python.exe -m pip install -r requirements-train.txt
+ultralytics>=8.3,<9
+PyYAML>=6.0,<7
+matplotlib>=3.9,<4
+opencv-python>=4.10,<6

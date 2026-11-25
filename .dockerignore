@@ -1,0 +1,14 @@
+.venv
+.env
+.git
+__pycache__
+.pytest_cache
+.ruff_cache
+tests
+*.db
+*.sqlite3
+model_weights
+uploads
+datasets
+runs
+training

@@ -1,0 +1,29 @@
+# Development example. Change DB credentials for real deployments.
+services:
+  api:
+    build: .
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://mushroom:mushroom_dev_password@db:5432/mushroom_db
+      CORS_ORIGINS: '["http://localhost:3000"]'
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: mushroom
+      POSTGRES_PASSWORD: mushroom_dev_password
+      POSTGRES_DB: mushroom_db
+    # The DB is available inside Compose; no host port required.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mushroom -d mushroom_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+volumes:
+  postgres_data:

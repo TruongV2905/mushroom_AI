@@ -1,0 +1,37 @@
+@baseUrl = http://127.0.0.1:8000
+
+### Liveness
+GET {{baseUrl}}/api/v1/health
+
+### Readiness
+GET {{baseUrl}}/api/v1/health/ready
+
+### List
+GET {{baseUrl}}/api/v1/mushrooms?page=1&size=10
+
+### Create (if API_KEY is configured: add X-API-Key header)
+POST {{baseUrl}}/api/v1/mushrooms
+Content-Type: application/json
+
+{
+  "code": "LC-001",
+  "name": "Nam linh chi do",
+  "stage": "UNKNOWN",
+  "description": "Mau nam linh chi thu nhat"
+}
+
+### Read
+GET {{baseUrl}}/api/v1/mushrooms/1
+
+### Update
+PATCH {{baseUrl}}/api/v1/mushrooms/1
+Content-Type: application/json
+
+{
+  "stage": "FRUITING"
+}
+
+### Delete
+DELETE {{baseUrl}}/api/v1/mushrooms/1
+
+### For image upload, use Swagger UI at /docs -> AI Demo -> Try it out.
