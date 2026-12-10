@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
 
+import grpc
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +18,7 @@ from PIL import Image
 from app.core.config import Settings
 from app.dependencies import get_scan_service
 from app.hardware.camera import MockCameraCapture
+from app.hardware.capture_client import GrpcCaptureClient
 from app.hardware.gantry import (
     DryRunGantryClient,
     Esp32WebGantryClient,
@@ -31,6 +35,10 @@ from app.models.scan import ScanStatus, ScanStepStatus
 from app.repositories.scan_repository import ScanRepository
 from app.schemas.scan import ScanStartRequest
 from app.services.scan_service import ResolvedScanConfig, ScanService, build_scan_plan
+from capture_service.camera import CameraStreamError, DryRunCaptureCamera
+from capture_service.generated import capture_pb2_grpc
+from capture_service.service import CaptureServiceServicer
+from capture_service.storage import InMemoryObjectStorage
 
 
 def test_build_scan_plan_3x5_serpentine_coordinates() -> None:
@@ -93,7 +101,12 @@ def test_build_scan_plan_3x5_serpentine_coordinates() -> None:
 
 
 def test_scan_service_executes_full_3x5_and_homes_start_and_end(tmp_path: Path) -> None:
-    settings = Settings(_env_file=None, scan_save_dir=str(tmp_path), esp32_dry_run=True)
+    settings = Settings(
+        _env_file=None,
+        scan_save_dir=str(tmp_path),
+        esp32_dry_run=True,
+        scan_capture_mode="local",
+    )
     repo = ScanRepository()
     service = ScanService(repository=repo, settings=settings)
 
@@ -526,3 +539,155 @@ def test_async_encode_and_save_does_not_block_next_gantry_move(tmp_path: Path) -
     assert all(step.status == ScanStepStatus.CAPTURED for step in session.steps)
     for step in session.steps:
         assert step.image_path is not None and Path(step.image_path).is_file()
+
+
+def test_grpc_capture_service_end_to_end_with_minio_mock(tmp_path: Path) -> None:
+    camera = DryRunCaptureCamera()
+    camera.start()
+    storage = InMemoryObjectStorage()
+    servicer = CaptureServiceServicer(
+        camera=camera,
+        storage=storage,
+        default_bucket="mushroom-images",
+    )
+
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    capture_pb2_grpc.add_CaptureServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            scan_save_dir=str(tmp_path),
+            esp32_dry_run=True,
+            scan_capture_mode="grpc",
+            capture_grpc_target=f"127.0.0.1:{port}",
+            minio_bucket="mushroom-images",
+        )
+        service = ScanService(
+            repository=ScanRepository(),
+            settings=settings,
+            capture_client_factory=lambda cfg: GrpcCaptureClient(target=cfg.capture_grpc_target),
+        )
+
+        health = service.get_capture_health(dry_run=False)
+        assert health.healthy is True
+        assert health.camera_ready is True
+        assert health.minio_ready is True
+
+        session = service.run_scan_sync(
+            ScanStartRequest(rows=2, cols=3, step_x_cm=17.0, step_y_cm=17.0, settle_seconds=0.0)
+        )
+        assert session.status == ScanStatus.COMPLETED
+        assert len(session.steps) == 6
+        assert len(storage.objects) == 6
+
+        for step in session.steps:
+            assert step.status == ScanStepStatus.CAPTURED
+            assert step.bucket == "mushroom-images"
+            assert step.object_key is not None
+            assert step.object_key.startswith(f"{session.scan_id}/step")
+            assert step.etag is not None
+            assert step.size_bytes and step.size_bytes > 0
+            raw_bytes = storage.objects[("mushroom-images", step.object_key)]
+            with Image.open(BytesIO(raw_bytes)) as img:
+                assert img.format == "JPEG"
+    finally:
+        server.stop(grace=1.0)
+        camera.stop()
+
+
+def test_scan_service_grpc_retry_continue_and_stop_policies(tmp_path: Path) -> None:
+    class FlakyCamera(DryRunCaptureCamera):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def grab_jpeg(self, label: str = "") -> bytes:
+            self.calls += 1
+            # Step 1 fails once then succeeds on retry; Step 2 fails permanently (all 3 attempts)
+            if self.calls == 1 or "step 2" in label:
+                raise CameraStreamError("Temporary RTSP frame glitch")
+            return super().grab_jpeg(label=label)
+
+    flaky_cam = FlakyCamera()
+    flaky_cam.start()
+    storage = InMemoryObjectStorage()
+    servicer = CaptureServiceServicer(camera=flaky_cam, storage=storage, default_bucket="test-bkt")
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    capture_pb2_grpc.add_CaptureServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            scan_save_dir=str(tmp_path),
+            esp32_dry_run=True,
+            scan_capture_mode="grpc",
+            capture_grpc_target=f"127.0.0.1:{port}",
+            minio_bucket="test-bkt",
+        )
+        service = ScanService(
+            repository=ScanRepository(),
+            settings=settings,
+            capture_client_factory=lambda cfg: GrpcCaptureClient(target=cfg.capture_grpc_target),
+        )
+
+        # Policy A: "continue" -> step 1 retries & succeeds (attempts=2), step 2 fails (attempts=3),
+        # step 3 still runs & succeeds, then returns to $27 pull-off with status=COMPLETED.
+        s_continue = service.run_scan_sync(
+            ScanStartRequest(
+                rows=1,
+                cols=3,
+                step_x_cm=10.0,
+                settle_seconds=0.0,
+                capture_max_retries=2,
+                on_capture_error="continue",
+            )
+        )
+        assert s_continue.status == ScanStatus.COMPLETED
+        assert len(s_continue.steps) == 3
+        assert s_continue.steps[0].status == ScanStepStatus.CAPTURED
+        assert s_continue.steps[0].attempts == 2
+        assert s_continue.steps[1].status == ScanStepStatus.FAILED
+        assert s_continue.steps[1].attempts == 3
+        assert s_continue.steps[2].status == ScanStepStatus.CAPTURED
+        assert s_continue.commands_sent[-1].startswith("$J=G53 G90 G21 X-7.000 Y7.000 ")
+
+        # Policy B: "stop" -> fails immediately after retries at step 2, skips step 3,
+        # STILL returns gantry to $27 pull-off, and marks session FAILED.
+        flaky_cam.calls = 10  # skip step 1 glitch so step 1 succeeds, step 2 fails
+        s_stop = service.run_scan_sync(
+            ScanStartRequest(
+                rows=1,
+                cols=3,
+                step_x_cm=10.0,
+                settle_seconds=0.0,
+                capture_max_retries=1,
+                on_capture_error="stop",
+            )
+        )
+        assert s_stop.status == ScanStatus.FAILED
+        assert s_stop.error is not None and "Step 2" in s_stop.error
+        assert len(s_stop.steps) == 2
+        assert s_stop.steps[1].status == ScanStepStatus.FAILED
+        assert s_stop.steps[1].attempts == 2
+        assert s_stop.commands_sent[-1].startswith("$J=G53 G90 G21 X-7.000 Y7.000 ")
+    finally:
+        server.stop(grace=1.0)
+        flaky_cam.stop()
+
+
+def test_capture_health_controller_endpoint(client: TestClient, tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, scan_save_dir=str(tmp_path), esp32_dry_run=True)
+    scan_service = ScanService(repository=ScanRepository(), settings=settings)
+    app.dependency_overrides[get_scan_service] = lambda: scan_service
+
+    res = client.get("/api/v1/scans/capture-health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["healthy"] is True
+    assert body["camera_ready"] is True
+    assert body["minio_ready"] is True

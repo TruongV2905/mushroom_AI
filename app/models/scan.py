@@ -32,6 +32,11 @@ class ScanStep:
     x_cm: float
     y_cm: float
     status: ScanStepStatus
+    attempts: int = 1
+    bucket: str | None = None
+    object_key: str | None = None
+    size_bytes: int | None = None
+    etag: str | None = None
     image_path: str | None = None
     captured_at: datetime = field(default_factory=utc_now)
     error: str | None = None
@@ -44,6 +49,11 @@ class ScanStep:
             "x_cm": self.x_cm,
             "y_cm": self.y_cm,
             "status": self.status.value,
+            "attempts": self.attempts,
+            "bucket": self.bucket,
+            "object_key": self.object_key,
+            "size_bytes": self.size_bytes,
+            "etag": self.etag,
             "image_path": self.image_path,
             "captured_at": self.captured_at.isoformat(),
             "error": self.error,
@@ -63,6 +73,9 @@ class ScanSession:
     feed_rate_mm_min: int
     output_dir: str
     total_steps: int
+    capture_mode: str = "grpc"
+    capture_max_retries: int = 2
+    on_capture_error: str = "continue"
     current_step: int = 0
     started_at: datetime = field(default_factory=utc_now)
     finished_at: datetime | None = None
@@ -75,6 +88,9 @@ class ScanSession:
             "scan_id": self.scan_id,
             "status": self.status.value,
             "dry_run": self.dry_run,
+            "capture_mode": self.capture_mode,
+            "capture_max_retries": self.capture_max_retries,
+            "on_capture_error": self.on_capture_error,
             "rows": self.rows,
             "cols": self.cols,
             "step_x_cm": self.step_x_cm,

@@ -8,7 +8,13 @@ from fastapi import APIRouter, Body, Depends, Query, status
 
 from app.core.security import require_write_api_key
 from app.dependencies import get_scan_service
-from app.schemas.scan import Esp32SettingsRead, ScanJobPage, ScanJobRead, ScanStartRequest
+from app.schemas.scan import (
+    CaptureHealthRead,
+    Esp32SettingsRead,
+    ScanJobPage,
+    ScanJobRead,
+    ScanStartRequest,
+)
 from app.services.scan_service import ScanService
 
 router = APIRouter(prefix="/scans", tags=["Rack Scanner"])
@@ -49,6 +55,18 @@ def get_esp32_settings(
     dry_run: Annotated[bool | None, Query()] = None,
 ) -> Esp32SettingsRead:
     return service.get_esp32_settings(esp32_base_url=esp32_base_url, dry_run=dry_run)
+
+
+@router.get("/capture-health", response_model=CaptureHealthRead)
+def get_capture_health(
+    service: Service,
+    capture_grpc_target: Annotated[str | None, Query()] = None,
+    dry_run: Annotated[bool | None, Query()] = None,
+) -> CaptureHealthRead:
+    return service.get_capture_health(
+        capture_grpc_target=capture_grpc_target,
+        dry_run=dry_run,
+    )
 
 
 @router.get("/{scan_id}", response_model=ScanJobRead)

@@ -1,6 +1,14 @@
 """Hardware adapters for ESP32-WEB gantry control and camera capture."""
 
 from app.hardware.camera import CameraCapture, CameraError, MockCameraCapture, OpenCVCameraCapture
+from app.hardware.capture_client import (
+    CaptureClient,
+    CaptureHealth,
+    CaptureOutcome,
+    GrpcCaptureClient,
+    LocalCaptureClient,
+    MockGrpcCaptureClient,
+)
 from app.hardware.gantry import (
     DryRunGantryClient,
     Esp32WebGantryClient,
@@ -18,13 +26,19 @@ from app.hardware.gantry import (
 __all__ = [
     "CameraCapture",
     "CameraError",
+    "CaptureClient",
+    "CaptureHealth",
+    "CaptureOutcome",
     "DryRunGantryClient",
     "Esp32WebGantryClient",
     "GantryController",
     "GantryError",
     "GantryStatus",
     "GrblSettings",
+    "GrpcCaptureClient",
+    "LocalCaptureClient",
     "MockCameraCapture",
+    "MockGrpcCaptureClient",
     "OpenCVCameraCapture",
     "compute_pull_off_machine_position",
     "derive_ws_url",

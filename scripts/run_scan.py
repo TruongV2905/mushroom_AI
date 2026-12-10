@@ -77,9 +77,39 @@ def parse_args() -> argparse.Namespace:
         help="Base output directory for captured images (default: captures)",
     )
     parser.add_argument(
+        "--capture-mode",
+        choices=("grpc", "local"),
+        default=None,
+        help="Capture mode: 'grpc' (Capture Service -> MinIO) or 'local' (disk)",
+    )
+    parser.add_argument(
+        "--grpc-target",
+        type=str,
+        default=None,
+        help="gRPC target of Capture Service (default: 127.0.0.1:50051)",
+    )
+    parser.add_argument(
+        "--bucket",
+        type=str,
+        default=None,
+        help="MinIO bucket override (default: mushroom-images)",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=None,
+        help="Retry count when capture returns False (default: 2)",
+    )
+    parser.add_argument(
+        "--on-error",
+        choices=("continue", "stop"),
+        default=None,
+        help="Behavior when capture still returns False after retries ('continue' or 'stop')",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Simulate gantry and camera without connecting to real hardware",
+        help="Simulate gantry and capture service without connecting to real hardware",
     )
     return parser.parse_args()
 
@@ -102,6 +132,11 @@ def main() -> None:
         esp32_base_url=args.esp32_url,
         camera_source=args.camera,
         output_dir=args.output_dir,
+        capture_mode=args.capture_mode,
+        capture_grpc_target=args.grpc_target,
+        bucket=args.bucket,
+        capture_max_retries=args.retries,
+        on_capture_error=args.on_error,
         dry_run=True if args.dry_run else None,
     )
 
@@ -109,13 +144,17 @@ def main() -> None:
     logger.info("Starting mushroom rack scan workflow...")
     session = service.run_scan_sync(payload)
 
+    captured_count = sum(1 for s in session.steps if s.status.value == "CAPTURED")
+    failed_count = sum(1 for s in session.steps if s.status.value == "FAILED")
+
     print(f"\n=== Scan Summary ({session.scan_id}) ===")
     print(f"Status:       {session.status.value}")
+    print(f"Capture mode: {session.capture_mode} (retries={session.capture_max_retries}, on_error={session.on_capture_error})")
     print(f"Grid:         {session.rows} rows x {session.cols} cols ({session.total_steps} steps)")
     print(f"Step size:    X={session.step_x_cm} cm, Y={session.step_y_cm} cm")
     print(f"Settle time:  {session.settle_seconds} s")
     print(f"Output dir:   {session.output_dir}")
-    print(f"Captured:     {len(session.steps)}/{session.total_steps}")
+    print(f"Captured:     {captured_count}/{session.total_steps} (failed: {failed_count})")
     print(f"Commands:     {len(session.commands_sent)} G-code commands")
     if session.error:
         print(f"Error:        {session.error}")

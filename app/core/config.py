@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     scan_camera_flush_frames: int = Field(default=4, ge=0, le=30)
     scan_save_dir: str = "captures"
 
+    # Capture Service (gRPC) + MinIO integration
+    scan_capture_mode: Literal["grpc", "local"] = "grpc"
+    capture_grpc_target: str = "127.0.0.1:50051"
+    capture_grpc_timeout_seconds: float = Field(default=15.0, gt=0.5, le=120.0)
+    scan_capture_max_retries: int = Field(default=2, ge=0, le=5)
+    scan_on_capture_error: Literal["continue", "stop"] = "continue"
+    minio_bucket: str = "mushroom-images"
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +25,11 @@ class ScanStartRequest(BaseModel):
     esp32_base_url: str | None = Field(default=None, min_length=1, max_length=255)
     camera_source: str | None = Field(default=None, min_length=1, max_length=255)
     output_dir: str | None = Field(default=None, min_length=1, max_length=500)
+    capture_mode: Literal["grpc", "local"] | None = None
+    capture_grpc_target: str | None = Field(default=None, min_length=1, max_length=255)
+    bucket: str | None = Field(default=None, min_length=1, max_length=120)
+    capture_max_retries: int | None = Field(default=None, ge=0, le=5)
+    on_capture_error: Literal["continue", "stop"] | None = None
     dry_run: bool | None = None
 
 
@@ -34,7 +40,12 @@ class ScanStepRead(BaseModel):
     x_cm: float
     y_cm: float
     status: ScanStepStatus
-    image_path: str | None
+    attempts: int = 1
+    bucket: str | None = None
+    object_key: str | None = None
+    size_bytes: int | None = None
+    etag: str | None = None
+    image_path: str | None = None
     captured_at: datetime
     error: str | None = None
 
@@ -45,6 +56,9 @@ class ScanJobRead(BaseModel):
     scan_id: str
     status: ScanStatus
     dry_run: bool
+    capture_mode: str = "grpc"
+    capture_max_retries: int = 2
+    on_capture_error: str = "continue"
     rows: int
     cols: int
     step_x_cm: float
@@ -87,5 +101,15 @@ class Esp32SettingsRead(BaseModel):
     homing_pull_off_mm: float | None = None
     pull_off_position_mm: dict[str, float] | None = None
     raw: dict[int, float] = Field(default_factory=dict)
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CaptureHealthRead(BaseModel):
+    target: str
+    healthy: bool
+    camera_ready: bool
+    minio_ready: bool
+    message: str
 
     model_config = ConfigDict(from_attributes=True)

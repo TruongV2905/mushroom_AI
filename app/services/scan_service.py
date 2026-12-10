@@ -11,12 +11,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.hardware.camera import CameraCapture, CameraError, MockCameraCapture, OpenCVCameraCapture
+from app.hardware.capture_client import (
+    CaptureClient,
+    CaptureOutcome,
+    GrpcCaptureClient,
+    LocalCaptureClient,
+    MockGrpcCaptureClient,
+)
 from app.hardware.gantry import (
     DryRunGantryClient,
     Esp32WebGantryClient,
@@ -32,7 +39,13 @@ from app.hardware.gantry import (
 )
 from app.models.scan import ScanSession, ScanStatus, ScanStep, ScanStepStatus, utc_now
 from app.repositories.scan_repository import ScanRepository
-from app.schemas.scan import Esp32SettingsRead, ScanJobPage, ScanJobRead, ScanStartRequest
+from app.schemas.scan import (
+    CaptureHealthRead,
+    Esp32SettingsRead,
+    ScanJobPage,
+    ScanJobRead,
+    ScanStartRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,11 +78,17 @@ class ResolvedScanConfig:
     esp32_base_url: str
     camera_source: str
     output_dir: str
+    capture_mode: Literal["grpc", "local"]
+    capture_grpc_target: str
+    bucket: str
+    capture_max_retries: int
+    on_capture_error: Literal["continue", "stop"]
     dry_run: bool
 
 
 GantryFactory = Callable[[ResolvedScanConfig], GantryController]
 CameraFactory = Callable[[ResolvedScanConfig], CameraCapture]
+CaptureClientFactory = Callable[[ResolvedScanConfig], CaptureClient]
 
 
 def build_scan_plan(
@@ -128,11 +147,16 @@ class ScanService:
         settings: Settings,
         gantry_factory: GantryFactory | None = None,
         camera_factory: CameraFactory | None = None,
+        capture_client_factory: CaptureClientFactory | None = None,
     ) -> None:
         self.repository = repository
         self.settings = settings
         self._gantry_factory = gantry_factory or self._default_gantry_factory
+        self._explicit_camera_factory = camera_factory
         self._camera_factory = camera_factory or self._default_camera_factory
+        self._capture_client_factory = (
+            capture_client_factory or self._default_capture_client_factory
+        )
         self._state_lock = Lock()
         self._active_scan_id: str | None = None
         self._cancel_event: Event | None = None
@@ -157,12 +181,30 @@ class ScanService:
             return MockCameraCapture()
         return OpenCVCameraCapture(source=cfg.camera_source)
 
+    def _default_capture_client_factory(self, cfg: ResolvedScanConfig) -> CaptureClient:
+        if self._explicit_camera_factory is not None or cfg.capture_mode == "local":
+            camera = self._camera_factory(cfg)
+            return LocalCaptureClient(
+                camera=camera,
+                repository=self.repository,
+                flush_frames=self.settings.scan_camera_flush_frames,
+            )
+        if cfg.dry_run:
+            return MockGrpcCaptureClient(target=cfg.capture_grpc_target)
+        return GrpcCaptureClient(
+            target=cfg.capture_grpc_target,
+            timeout_seconds=self.settings.capture_grpc_timeout_seconds,
+        )
+
     def _resolve_config(
         self, payload: ScanStartRequest | None, scan_id: str
     ) -> ResolvedScanConfig:
         req = payload or ScanStartRequest()
         base_dir = Path(req.output_dir or self.settings.scan_save_dir)
         run_dir = str(base_dir / scan_id)
+        capture_mode = req.capture_mode or (
+            "local" if self._explicit_camera_factory is not None else self.settings.scan_capture_mode
+        )
         return ResolvedScanConfig(
             rows=req.rows if req.rows is not None else self.settings.scan_rows,
             cols=req.cols if req.cols is not None else self.settings.scan_cols,
@@ -201,6 +243,15 @@ class ScanService:
             esp32_base_url=req.esp32_base_url or self.settings.esp32_base_url,
             camera_source=req.camera_source or self.settings.scan_camera_source,
             output_dir=run_dir,
+            capture_mode=capture_mode,
+            capture_grpc_target=req.capture_grpc_target or self.settings.capture_grpc_target,
+            bucket=req.bucket or self.settings.minio_bucket,
+            capture_max_retries=(
+                req.capture_max_retries
+                if req.capture_max_retries is not None
+                else self.settings.scan_capture_max_retries
+            ),
+            on_capture_error=req.on_capture_error or self.settings.scan_on_capture_error,
             dry_run=req.dry_run if req.dry_run is not None else self.settings.esp32_dry_run,
         )
 
@@ -221,6 +272,9 @@ class ScanService:
                 scan_id=scan_id,
                 status=ScanStatus.RUNNING,
                 dry_run=cfg.dry_run,
+                capture_mode=cfg.capture_mode,
+                capture_max_retries=cfg.capture_max_retries,
+                on_capture_error=cfg.on_capture_error,
                 rows=cfg.rows,
                 cols=cfg.cols,
                 step_x_cm=cfg.step_x_cm,
@@ -326,6 +380,11 @@ class ScanService:
             esp32_base_url=resolved_url,
             camera_source=self.settings.scan_camera_source,
             output_dir=self.settings.scan_save_dir,
+            capture_mode=self.settings.scan_capture_mode,
+            capture_grpc_target=self.settings.capture_grpc_target,
+            bucket=self.settings.minio_bucket,
+            capture_max_retries=self.settings.scan_capture_max_retries,
+            on_capture_error=self.settings.scan_on_capture_error,
             dry_run=resolved_dry_run,
         )
         gantry = self._gantry_factory(cfg)
@@ -362,6 +421,49 @@ class ScanService:
                 {"x": pull_off_pos[0], "y": pull_off_pos[1]} if pull_off_pos else None
             ),
             raw=grbl.raw,
+        )
+
+    def get_capture_health(
+        self,
+        capture_grpc_target: str | None = None,
+        dry_run: bool | None = None,
+    ) -> CaptureHealthRead:
+        """Check gRPC Capture Service + RTSP camera + MinIO readiness."""
+        resolved_dry_run = self.settings.esp32_dry_run if dry_run is None else dry_run
+        resolved_target = capture_grpc_target or self.settings.capture_grpc_target
+        cfg = ResolvedScanConfig(
+            rows=self.settings.scan_rows,
+            cols=self.settings.scan_cols,
+            step_x_cm=self.settings.scan_step_x_cm,
+            step_y_cm=self.settings.scan_step_y_cm,
+            settle_seconds=self.settings.scan_settle_seconds,
+            use_esp32_speed=self.settings.scan_use_esp32_speed,
+            feed_rate_mm_min=self.settings.scan_feed_rate_mm_min,
+            explicit_feed_rate=False,
+            feed_x_mm_min=self.settings.scan_feed_x_mm_min,
+            feed_y_mm_min=self.settings.scan_feed_y_mm_min,
+            esp32_base_url=self.settings.esp32_base_url,
+            camera_source=self.settings.scan_camera_source,
+            output_dir=self.settings.scan_save_dir,
+            capture_mode="grpc",
+            capture_grpc_target=resolved_target,
+            bucket=self.settings.minio_bucket,
+            capture_max_retries=self.settings.scan_capture_max_retries,
+            on_capture_error=self.settings.scan_on_capture_error,
+            dry_run=resolved_dry_run,
+        )
+        client = self._capture_client_factory(cfg)
+        try:
+            client.open()
+            health = client.health_check()
+        finally:
+            client.close()
+        return CaptureHealthRead(
+            target=health.target,
+            healthy=health.healthy,
+            camera_ready=health.camera_ready,
+            minio_ready=health.minio_ready,
+            message=health.message,
         )
 
     def _validate_travel_limits(
@@ -516,7 +618,7 @@ class ScanService:
             cancel_event=cancel_event,
         )
 
-    def _persist_step_async(
+    def _persist_local_step_async(
         self,
         session: ScanSession,
         session_lock: Lock,
@@ -525,8 +627,9 @@ class ScanService:
         camera: CameraCapture,
         raw_frame: Any,
         grab_error: str | None,
+        attempts: int,
     ) -> None:
-        """Encode JPEG and persist image + manifest on a background worker thread."""
+        """Encode JPEG and persist image + manifest on a background worker thread (local mode)."""
         if grab_error is not None:
             step = ScanStep(
                 step_index=wp.step_index,
@@ -535,6 +638,7 @@ class ScanService:
                 x_cm=wp.x_cm,
                 y_cm=wp.y_cm,
                 status=ScanStepStatus.FAILED,
+                attempts=attempts,
                 error=grab_error,
             )
         else:
@@ -548,6 +652,8 @@ class ScanService:
                     x_cm=wp.x_cm,
                     y_cm=wp.y_cm,
                     status=ScanStepStatus.CAPTURED,
+                    attempts=attempts,
+                    size_bytes=len(jpeg_bytes),
                     image_path=saved_path,
                 )
             except (CameraError, OSError) as exc:
@@ -565,6 +671,7 @@ class ScanService:
                     x_cm=wp.x_cm,
                     y_cm=wp.y_cm,
                     status=ScanStepStatus.FAILED,
+                    attempts=attempts,
                     error=str(exc),
                 )
 
@@ -572,6 +679,59 @@ class ScanService:
             session.steps.append(step)
             session.current_step = wp.step_index
             self.repository.save(session)
+
+    def _record_step_and_save_manifest_async(
+        self,
+        session: ScanSession,
+        session_lock: Lock,
+        step: ScanStep,
+    ) -> None:
+        with session_lock:
+            session.steps.append(step)
+            session.current_step = step.step_index
+            self.repository.save(session)
+
+    def _capture_via_client_with_retry(
+        self,
+        client: CaptureClient,
+        session: ScanSession,
+        cfg: ResolvedScanConfig,
+        wp: PlannedWaypoint,
+        object_key: str,
+        cancel_event: Event,
+    ) -> tuple[CaptureOutcome, int]:
+        """Call gRPC CaptureAndUpload (or custom CaptureClient) with configurable retries."""
+        max_attempts = 1 + max(0, cfg.capture_max_retries)
+        last_outcome = CaptureOutcome(success=False, error="No capture attempt executed")
+
+        for attempt in range(1, max_attempts + 1):
+            if cancel_event.is_set():
+                return last_outcome, attempt - 1
+            last_outcome = client.capture_step(
+                scan_id=session.scan_id,
+                step_index=wp.step_index,
+                row=wp.row,
+                col=wp.col,
+                bucket=cfg.bucket,
+                object_key=object_key,
+                output_dir=session.output_dir,
+            )
+            if last_outcome.success:
+                return last_outcome, attempt
+            logger.warning(
+                "Capture attempt %d/%d failed at step %02d (r%d, c%d): %s",
+                attempt,
+                max_attempts,
+                wp.step_index,
+                wp.row,
+                wp.col,
+                last_outcome.error,
+            )
+            if attempt < max_attempts:
+                if sleep_interruptible(0.15, cancel_event):
+                    return last_outcome, attempt
+
+        return last_outcome, max_attempts
 
     def _flush_pending_saves(self, pending_saves: list[Future[None]]) -> None:
         for future in pending_saves:
@@ -585,24 +745,29 @@ class ScanService:
         cancel_event: Event,
     ) -> None:
         gantry: GantryController | None = None
-        camera: CameraCapture | None = None
+        capture_client: CaptureClient | None = None
         session_lock = Lock()
         save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-saver")
         pending_saves: list[Future[None]] = []
+        aborted_on_capture_error = False
         try:
             gantry = self._gantry_factory(cfg)
             grbl_settings = gantry.get_settings()
             self._validate_travel_limits(cfg, grbl_settings)
             feed_x, feed_y = self._resolve_axis_speeds(cfg, grbl_settings)
             logger.info(
-                "Resolved scan speeds: X=%d mm/min, Y=%d mm/min (use_esp32_speed=%s)",
+                "Resolved scan speeds: X=%d mm/min, Y=%d mm/min "
+                "(use_esp32_speed=%s, capture_mode=%s, retries=%d, on_error=%s)",
                 feed_x,
                 feed_y,
                 cfg.use_esp32_speed,
+                cfg.capture_mode,
+                cfg.capture_max_retries,
+                cfg.on_capture_error,
             )
 
-            camera = self._camera_factory(cfg)
-            camera.open()
+            capture_client = self._capture_client_factory(cfg)
+            capture_client.open()
 
             # 1. Initial Hard Home before starting Row 1
             self._run_hard_home(gantry, session, session_lock, cancel_event)
@@ -663,7 +828,7 @@ class ScanService:
                         session.status = ScanStatus.CANCELLED
                     break
 
-                # Pause to let camera stabilize before instant frame grab
+                # Pause to let camera stabilize before triggering capture
                 t_settle = time.perf_counter()
                 if sleep_interruptible(cfg.settle_seconds, cancel_event):
                     with session_lock:
@@ -672,50 +837,130 @@ class ScanService:
                 settle_s = time.perf_counter() - t_settle
 
                 filename = f"step{wp.step_index:02d}_r{wp.row}_c{wp.col}.jpg"
-                label = f"{session.scan_id} | step {wp.step_index}/{session.total_steps} (r{wp.row}, c{wp.col})"
+                object_key = f"{session.scan_id}/{filename}"
+                label = (
+                    f"{session.scan_id} | step {wp.step_index}/{session.total_steps} "
+                    f"(r{wp.row}, c{wp.col})"
+                )
 
-                t_grab = time.perf_counter()
-                raw_frame: Any = None
-                grab_error: str | None = None
-                try:
-                    raw_frame = camera.grab_frame(label=label)
-                except CameraError as exc:
-                    grab_error = str(exc)
-                    logger.error(
-                        "Camera grab failed at step %d (r%d, c%d): %s",
+                if isinstance(capture_client, LocalCaptureClient):
+                    t_grab = time.perf_counter()
+                    raw_frame: Any = None
+                    grab_error: str | None = None
+                    max_attempts = 1 + max(0, cfg.capture_max_retries)
+                    attempts = 0
+                    for attempt in range(1, max_attempts + 1):
+                        attempts = attempt
+                        try:
+                            raw_frame = capture_client.camera.grab_frame(label=label)
+                            grab_error = None
+                            break
+                        except CameraError as exc:
+                            grab_error = str(exc)
+                            logger.warning(
+                                "Local grab attempt %d/%d failed at step %d: %s",
+                                attempt,
+                                max_attempts,
+                                wp.step_index,
+                                exc,
+                            )
+                    grab_ms = (time.perf_counter() - t_grab) * 1000.0
+                    pending_saves.append(
+                        save_executor.submit(
+                            self._persist_local_step_async,
+                            session,
+                            session_lock,
+                            wp,
+                            filename,
+                            capture_client.camera,
+                            raw_frame,
+                            grab_error,
+                            attempts,
+                        )
+                    )
+                    logger.info(
+                        "Step %02d/%d (r%d, c%d): move_wait=%.2fs | settle=%.2fs | "
+                        "grab=%.1fms (local async)",
                         wp.step_index,
+                        session.total_steps,
                         wp.row,
                         wp.col,
-                        exc,
+                        move_wait_s,
+                        settle_s,
+                        grab_ms,
                     )
-                grab_ms = (time.perf_counter() - t_grab) * 1000.0
+                    if grab_error is not None and cfg.on_capture_error == "stop":
+                        aborted_on_capture_error = True
+                        with session_lock:
+                            session.error = (
+                                f"Step {wp.step_index} (r{wp.row}, c{wp.col}) failed after "
+                                f"{attempts} attempts: {grab_error}"
+                            )
+                        break
+                else:
+                    t_cap = time.perf_counter()
+                    outcome, attempts = self._capture_via_client_with_retry(
+                        client=capture_client,
+                        session=session,
+                        cfg=cfg,
+                        wp=wp,
+                        object_key=object_key,
+                        cancel_event=cancel_event,
+                    )
+                    cap_ms = (time.perf_counter() - t_cap) * 1000.0
 
-                # Offload JPEG encode + disk write + manifest update so gantry moves immediately.
-                pending_saves.append(
-                    save_executor.submit(
-                        self._persist_step_async,
-                        session,
-                        session_lock,
-                        wp,
-                        filename,
-                        camera,
-                        raw_frame,
-                        grab_error,
+                    step = ScanStep(
+                        step_index=wp.step_index,
+                        row=wp.row,
+                        col=wp.col,
+                        x_cm=wp.x_cm,
+                        y_cm=wp.y_cm,
+                        status=(
+                            ScanStepStatus.CAPTURED
+                            if outcome.success
+                            else ScanStepStatus.FAILED
+                        ),
+                        attempts=attempts,
+                        bucket=outcome.bucket,
+                        object_key=outcome.object_key,
+                        size_bytes=outcome.size_bytes,
+                        etag=outcome.etag,
+                        image_path=outcome.image_path,
+                        error=outcome.error,
                     )
-                )
-                logger.info(
-                    "Step %02d/%d (r%d, c%d): move_wait=%.2fs | settle=%.2fs | grab=%.1fms (saving async)",
-                    wp.step_index,
-                    session.total_steps,
-                    wp.row,
-                    wp.col,
-                    move_wait_s,
-                    settle_s,
-                    grab_ms,
-                )
+                    pending_saves.append(
+                        save_executor.submit(
+                            self._record_step_and_save_manifest_async,
+                            session,
+                            session_lock,
+                            step,
+                        )
+                    )
+                    logger.info(
+                        "Step %02d/%d (r%d, c%d): move_wait=%.2fs | settle=%.2fs | "
+                        "grpc_capture=%.1fms | ok=%s | attempts=%d | key=%s",
+                        wp.step_index,
+                        session.total_steps,
+                        wp.row,
+                        wp.col,
+                        move_wait_s,
+                        settle_s,
+                        cap_ms,
+                        outcome.success,
+                        attempts,
+                        outcome.object_key or "-",
+                    )
+                    if not outcome.success and cfg.on_capture_error == "stop":
+                        aborted_on_capture_error = True
+                        with session_lock:
+                            session.error = (
+                                f"Step {wp.step_index} (r{wp.row}, c{wp.col}) failed after "
+                                f"{attempts} attempts: {outcome.error}"
+                            )
+                        break
 
             # Final return: move X & Y simultaneously to post-homing `$27` pull-off (no second $H)
-            if session.status == ScanStatus.CANCELLED:
+            if session.status == ScanStatus.CANCELLED or aborted_on_capture_error:
                 try:
                     self._return_to_pull_off_position(
                         gantry,
@@ -728,7 +973,7 @@ class ScanService:
                         feed_y,
                     )
                 except GantryError as exc:
-                    logger.warning("Return to pull-off position after cancel failed: %s", exc)
+                    logger.warning("Return to pull-off position after abort failed: %s", exc)
             else:
                 self._return_to_pull_off_position(
                     gantry,
@@ -741,10 +986,12 @@ class ScanService:
                     feed_y,
                 )
 
-            # Ensure every async JPEG encode & disk save finishes before marking COMPLETED.
+            # Ensure all async manifest/local writes finish before setting final status.
             self._flush_pending_saves(pending_saves)
             with session_lock:
-                if session.status != ScanStatus.CANCELLED:
+                if aborted_on_capture_error:
+                    session.status = ScanStatus.FAILED
+                elif session.status != ScanStatus.CANCELLED:
                     session.status = ScanStatus.COMPLETED
 
         except (GantryError, CameraError, OSError) as exc:
@@ -763,8 +1010,8 @@ class ScanService:
             except Exception as exc:
                 logger.warning("Failed flushing pending image saves: %s", exc)
             save_executor.shutdown(wait=True)
-            if camera is not None:
-                camera.close()
+            if capture_client is not None:
+                capture_client.close()
             if gantry is not None:
                 gantry.close()
             with session_lock:
