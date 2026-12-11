@@ -15,9 +15,7 @@ from app.ai.inference import MushroomDetector
 from app.core.config import get_settings
 from app.core.exceptions import AppError, app_error_handler
 from app.core.logging import configure_logging
-from app.repositories.scan_repository import ScanRepository
 from app.routers.router import api_router
-from app.services.scan_service import ScanService
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -35,10 +33,6 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         qr_mushroom_direction=cfg.qr_mushroom_direction,
         qr_depth_scale_factor=cfg.qr_depth_scale_factor,
         harvest_target_diameter_cm=cfg.harvest_target_diameter_cm,
-    )
-    application.state.scan_service = ScanService(
-        repository=ScanRepository(),
-        settings=cfg,
     )
     yield
 

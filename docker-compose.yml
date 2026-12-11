@@ -7,16 +7,11 @@ services:
       APP_ENV: development
       DATABASE_URL: postgresql+psycopg://mushroom:mushroom_dev_password@db:5432/mushroom_db
       CORS_ORIGINS: '["http://localhost:3000"]'
-      SCAN_CAPTURE_MODE: grpc
-      CAPTURE_GRPC_TARGET: capture-service:50051
-      MINIO_BUCKET: mushroom-images
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
-      capture-service:
-        condition: service_started
 
   capture-service:
     build:
@@ -25,7 +20,7 @@ services:
     environment:
       CAPTURE_GRPC_HOST: 0.0.0.0
       CAPTURE_GRPC_PORT: 50051
-      CAPTURE_CAMERA_SOURCE: ${SCAN_CAMERA_SOURCE:-rtsp://Linhchi:linhchi%40123@192.168.10.162:554/stream1}
+      CAPTURE_CAMERA_SOURCE: ${CAPTURE_CAMERA_SOURCE:-rtsp://Linhchi:linhchi%40123@192.168.10.162:554/stream1}
       CAPTURE_DRY_RUN: ${CAPTURE_DRY_RUN:-false}
       MINIO_ENDPOINT: minio:9000
       MINIO_ACCESS_KEY: minioadmin

@@ -13,7 +13,6 @@ htmlcov/
 .idea/
 .vscode/.ropeproject
 uploads/
-captures/
 datasets/
 runs/
 model_weights/
