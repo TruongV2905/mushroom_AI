@@ -20,7 +20,7 @@ Model v2 (`model_weights/reishi_4stages_v2_best.pt`) vượt trội rõ rệt so
   ```env
   MODEL_WEIGHTS_PATH=model_weights/reishi_4stages_v2_best.pt
   ```
-- [ ] Khởi động lại FastAPI server và test thử endpoint `POST /api/v1/mushrooms/analyze-by-qr` hoặc `scripts/camera_client.py`.
+- [ ] Khởi động lại FastAPI server và test thử endpoint `POST /api/v1/mushrooms/analyze-by-qr`.
 
 ---
 

@@ -7,16 +7,25 @@ services:
       APP_ENV: development
       DATABASE_URL: postgresql+psycopg://mushroom:mushroom_dev_password@db:5432/mushroom_db
       CORS_ORIGINS: '["http://localhost:3000"]'
+      SAVE_ANALYSIS_IMAGES: "true"
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: mushroom-images
+      MINIO_PUBLIC_URL: http://localhost:9000
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
+      minio:
+        condition: service_healthy
 
   capture-service:
     build:
       context: .
-      dockerfile: capture_service/Dockerfile
+      dockerfile: app/grpc/server/Dockerfile
     environment:
       CAPTURE_GRPC_HOST: 0.0.0.0
       CAPTURE_GRPC_PORT: 50051
@@ -56,7 +65,8 @@ services:
       POSTGRES_USER: mushroom
       POSTGRES_PASSWORD: mushroom_dev_password
       POSTGRES_DB: mushroom_db
-    # The DB is available inside Compose; no host port required.
+    ports:
+      - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mushroom -d mushroom_db"]
       interval: 5s

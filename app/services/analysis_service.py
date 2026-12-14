@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from app.ai.inference import MushroomDetector
 from app.ai.postprocessing import GrowthSample
 from app.ai.qr_locator import QRInfo
-from app.ai.visualizer import save_analysis_images
+from app.ai.visualizer import save_analysis_images_to_minio
 from app.core.exceptions import AppError
+from app.core.storage import MinioStorage
 from app.models.analysis_record import AnalysisRecord
 from app.models.mushroom import Mushroom, utc_now
 from app.repositories.analysis_repository import AnalysisRepository
@@ -25,11 +25,11 @@ class AnalysisService:
         self,
         db: Session,
         detector: MushroomDetector,
-        uploads_dir: str | Path | None = None,
+        storage: MinioStorage | None = None,
     ) -> None:
         self.db = db
         self.detector = detector
-        self.uploads_dir = uploads_dir
+        self.storage = storage
         self.mushroom_repo = MushroomRepository(db)
         self.analysis_repo = AnalysisRepository(db)
 
@@ -118,11 +118,11 @@ class AnalysisService:
 
         original_url: str | None = None
         annotated_url: str | None = None
-        if self.uploads_dir is not None:
-            original_url, annotated_url = save_analysis_images(
+        if self.storage is not None:
+            original_url, annotated_url = save_analysis_images_to_minio(
                 image_bytes=image_bytes,
                 result=result,
-                uploads_dir=self.uploads_dir,
+                storage=self.storage,
                 qr_info=qr_for_draw,
             )
             result = result.model_copy(

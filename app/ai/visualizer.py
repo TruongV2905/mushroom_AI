@@ -1,9 +1,8 @@
-"""Render detection overlays onto images and persist original/annotated copies."""
+"""Render detection overlays onto images and upload original/annotated copies to MinIO."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import uuid4
 
 import cv2
@@ -11,6 +10,7 @@ import numpy as np
 
 from app.ai.inference import decode_image_bgr
 from app.ai.qr_locator import QRInfo
+from app.core.storage import MinioStorage
 from app.schemas.response import AnalysisResult
 
 
@@ -100,41 +100,44 @@ def render_annotated_image(
     return canvas
 
 
-def save_analysis_images(
+def save_analysis_images_to_minio(
     image_bytes: bytes,
     result: AnalysisResult,
-    uploads_dir: str | Path,
+    storage: MinioStorage,
     qr_info: QRInfo | None = None,
 ) -> tuple[str | None, str | None]:
-    """Save original and annotated detection images under `uploads_dir/analyses/`.
+    """Upload original and annotated detection images directly to MinIO.
 
     Returns:
-        Tuple of URL paths: (original_image_url, annotated_image_url).
+        Tuple of object URLs: (original_image_url, annotated_image_url).
     """
-    base_dir = Path(uploads_dir)
-    sub_dir = Path("analyses") / f"mushroom_{result.mushroom_id}"
-    target_dir = base_dir / sub_dir
-    target_dir.mkdir(parents=True, exist_ok=True)
-
+    prefix = f"analyses/mushroom_{result.mushroom_id}"
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     uid = uuid4().hex[:6]
-    ext = ".png" if result.image.format == "PNG" else ".jpg"
-    orig_name = f"{stamp}_{uid}_original{ext}"
-    ann_name = f"{stamp}_{uid}_annotated.jpg"
+    is_png = result.image.format == "PNG"
+    ext = ".png" if is_png else ".jpg"
+    orig_content_type = "image/png" if is_png else "image/jpeg"
+    orig_key = f"{prefix}/{stamp}_{uid}_original{ext}"
+    ann_key = f"{prefix}/{stamp}_{uid}_annotated.jpg"
 
-    orig_path = target_dir / orig_name
-    orig_path.write_bytes(image_bytes)
-    original_url = f"/uploads/{sub_dir.as_posix()}/{orig_name}"
+    original_url = storage.upload_bytes(
+        object_key=orig_key,
+        data=image_bytes,
+        content_type=orig_content_type,
+    )
 
     image_bgr = decode_image_bgr(image_bytes)
     if image_bgr is None:
         return original_url, None
 
     annotated = render_annotated_image(image_bgr, result, qr_info=qr_info)
-    ann_path = target_dir / ann_name
     ok, encoded = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not ok:
         return original_url, None
-    ann_path.write_bytes(encoded.tobytes())
-    annotated_url = f"/uploads/{sub_dir.as_posix()}/{ann_name}"
+
+    annotated_url = storage.upload_bytes(
+        object_key=ann_key,
+        data=encoded.tobytes(),
+        content_type="image/jpeg",
+    )
     return original_url, annotated_url

@@ -7,8 +7,8 @@ __pycache__
 tests
 *.db
 *.sqlite3
-model_weights
 uploads
 datasets
 runs
 training
+logs

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.inference import MushroomDetector
 from app.core.config import get_settings
+from app.core.storage import MinioStorage
 from app.db.session import get_db
 from app.services.analysis_service import AnalysisService
 from app.services.mushroom_service import MushroomService
@@ -33,10 +34,27 @@ def get_detector(request: Request) -> MushroomDetector:
     return detector
 
 
+def get_storage(request: Request) -> MinioStorage | None:
+    settings = get_settings()
+    if not settings.save_analysis_images:
+        return None
+    storage = getattr(request.app.state, "storage", None)
+    if storage is None:
+        storage = MinioStorage(
+            endpoint=settings.minio_endpoint,
+            access_key=settings.minio_access_key,
+            secret_key=settings.minio_secret_key,
+            bucket=settings.minio_bucket,
+            secure=settings.minio_secure,
+            public_url=settings.minio_public_url,
+        )
+        request.app.state.storage = storage
+    return storage
+
+
 def get_analysis_service(
     db: Annotated[Session, Depends(get_db)],
     detector: Annotated[MushroomDetector, Depends(get_detector)],
+    storage: Annotated[MinioStorage | None, Depends(get_storage)],
 ) -> AnalysisService:
-    settings = get_settings()
-    uploads_dir = settings.uploads_dir if settings.save_analysis_images else None
-    return AnalysisService(db=db, detector=detector, uploads_dir=uploads_dir)
+    return AnalysisService(db=db, detector=detector, storage=storage)

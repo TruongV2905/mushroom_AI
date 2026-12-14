@@ -3,7 +3,6 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
 
@@ -11,12 +10,12 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 from app.ai.inference import MushroomDetector
 from app.core.config import get_settings
 from app.core.exceptions import AppError, app_error_handler
 from app.core.logging import configure_logging
+from app.core.storage import MinioStorage
 from app.routers.router import api_router
 
 settings = get_settings()
@@ -36,6 +35,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         qr_depth_scale_factor=cfg.qr_depth_scale_factor,
         harvest_target_diameter_cm=cfg.harvest_target_diameter_cm,
     )
+    if cfg.save_analysis_images:
+        application.state.storage = MinioStorage(
+            endpoint=cfg.minio_endpoint,
+            access_key=cfg.minio_access_key,
+            secret_key=cfg.minio_secret_key,
+            bucket=cfg.minio_bucket,
+            secure=cfg.minio_secure,
+            public_url=cfg.minio_public_url,
+        )
+    else:
+        application.state.storage = None
     yield
 
 
@@ -93,10 +103,6 @@ async def request_logging(request: Request, call_next):
 
 
 app.include_router(api_router, prefix="/api/v1")
-
-uploads_path = Path(settings.uploads_dir)
-uploads_path.mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=str(uploads_path)), name="uploads")
 
 
 @app.get("/", tags=["Root"])

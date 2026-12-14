@@ -10,7 +10,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "Mushroom AI API"
     app_env: Literal["development", "testing", "production"] = "development"
-    database_url: str = "sqlite:///./mushroom.db"
+    database_url: str = (
+        "postgresql+psycopg://mushroom:mushroom_dev_password@localhost:5432/mushroom_db"
+    )
     log_level: str = "INFO"
     api_key: str = ""  # Optional demo write protection, not a replacement for real authentication.
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
@@ -25,7 +27,14 @@ class Settings(BaseSettings):
     qr_depth_scale_factor: float = Field(default=1.0, gt=0.2, le=2.0)
     harvest_target_diameter_cm: float = Field(default=11.0, gt=2.0, le=40.0)
     save_analysis_images: bool = True
-    uploads_dir: str = "uploads"
+
+    # MinIO object storage for analysis & detected images
+    minio_endpoint: str = "localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_secure: bool = False
+    minio_bucket: str = "mushroom-images"
+    minio_public_url: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

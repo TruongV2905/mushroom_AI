@@ -1,6 +1,5 @@
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
-from pathlib import Path
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -16,11 +15,31 @@ from app.ai.postprocessing import (
     measure_white_rim_ratio,
 )
 from app.ai.qr_locator import QRInfo, _build_qr_info, select_detection_relative_to_qr
-from app.ai.visualizer import save_analysis_images
-from app.dependencies import get_detector
+from app.ai.visualizer import save_analysis_images_to_minio
+from app.dependencies import get_detector, get_storage
 from app.main import app
 from app.schemas.enums import MushroomStage
 from app.schemas.response import AnalysisResult, DetectionBox, ImageInfo
+
+
+class FakeMinioStorage:
+    """In-memory stub mirroring MinioStorage.upload_bytes for tests."""
+
+    def __init__(self, public_url: str = "http://minio.test:9000", bucket: str = "test-bkt"):
+        self.public_url = public_url
+        self.bucket = bucket
+        self.objects: dict[str, tuple[bytes, str]] = {}
+
+    def upload_bytes(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str = "image/jpeg",
+        bucket: str | None = None,
+    ) -> str:
+        target = bucket or self.bucket
+        self.objects[object_key] = (data, content_type)
+        return f"{self.public_url}/{target}/{object_key}"
 
 
 def _make_png_bytes(width: int = 320, height: int = 240) -> bytes:
@@ -172,7 +191,7 @@ def test_harvest_estimator_uses_visual_and_growth_trend() -> None:
     assert trend.days_until_harvest == 8  # (11 - 7) / 0.5 = 8 days
 
 
-def test_save_analysis_images_writes_original_and_annotated(tmp_path: Path) -> None:
+def test_save_analysis_images_uploads_original_and_annotated_to_minio() -> None:
     raw = _make_png_bytes(320, 240)
     result = AnalysisResult(
         mushroom_id=7,
@@ -193,11 +212,13 @@ def test_save_analysis_images_writes_original_and_annotated(tmp_path: Path) -> N
             )
         ],
     )
-    orig_url, ann_url = save_analysis_images(raw, result, uploads_dir=tmp_path)
-    assert orig_url is not None and orig_url.startswith("/uploads/analyses/mushroom_7/")
+    fake_storage = FakeMinioStorage()
+    orig_url, ann_url = save_analysis_images_to_minio(raw, result, storage=fake_storage)
+    assert orig_url is not None and "/analyses/mushroom_7/" in orig_url
     assert ann_url is not None and ann_url.endswith("_annotated.jpg")
-    assert (tmp_path / orig_url.removeprefix("/uploads/")).is_file()
-    assert (tmp_path / ann_url.removeprefix("/uploads/")).is_file()
+    assert len(fake_storage.objects) == 2
+    assert any(k.endswith("_original.png") for k in fake_storage.objects)
+    assert any(k.endswith("_annotated.jpg") for k in fake_storage.objects)
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +243,9 @@ def test_configured_detector_updates_stage_and_saves_history(client: TestClient)
         fake_qr=qr,
         direction="below",
     )
+    fake_storage = FakeMinioStorage()
     app.dependency_overrides[get_detector] = lambda: fake_detector
+    app.dependency_overrides[get_storage] = lambda: fake_storage
     try:
         resp = client.post(
             "/api/v1/mushrooms/analyze-by-qr",
@@ -236,6 +259,8 @@ def test_configured_detector_updates_stage_and_saves_history(client: TestClient)
         assert body["stage"] == "MATURING"
         assert body["diameter_cm"] == 9.0  # 90px * (5cm / 50px)
         assert body["days_until_harvest"] is not None
+        assert body["original_image_url"].startswith("http://minio.test:9000/test-bkt/analyses/")
+        assert body["annotated_image_url"].endswith("_annotated.jpg")
 
         # Verify mushroom stage updated and history record saved
         bag = client.get(f"/api/v1/mushrooms/{created['id']}").json()
@@ -248,6 +273,7 @@ def test_configured_detector_updates_stage_and_saves_history(client: TestClient)
         assert hist["items"][0]["diameter_cm"] == 9.0
     finally:
         app.dependency_overrides.pop(get_detector, None)
+        app.dependency_overrides.pop(get_storage, None)
 
 
 def test_analyze_by_qr_returns_422_when_no_qr_present(client: TestClient) -> None:

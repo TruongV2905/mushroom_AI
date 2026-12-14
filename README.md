@@ -42,11 +42,13 @@ mushroom_AI/
 │   ├── repositories/           # DB queries
 │   ├── services/               # Business rules, transactions
 │   ├── routers/                # REST API
-│   ├── ai/                     # Kiểm tra ảnh + inference placeholder
+│   ├── ai/                     # Kiểm tra ảnh + inference YOLO + QR calibration
+│   ├── grpc/                   # gRPC layer: generated/ stubs, client/, server/ (CaptureService -> MinIO)
 │   └── utils/                  # Helpers
-├── alembic/                    # SQL migration 0001
+├── proto/                      # Contract gRPC (.proto)
+├── alembic/                    # SQL migration
 ├── tests/                      # pytest (isolated SQLite)
-├── docs/                       # Quy tắc code + cách thêm API
+├── docs/                       # Quy tắc code, kiến trúc & cách thêm API
 ├── examples/requests.http      # Ví dụ gọi API từ VS Code REST Client
 ├── scripts/                    # PowerShell setup/run
 ├── .env.example                # Sample config, không có secret thật
