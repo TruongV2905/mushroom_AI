@@ -1,4 +1,5 @@
-# Development example. Change DB credentials for real deployments.
+# Development & local stack: FastAPI API + gRPC Capture Service + MinIO + PostgreSQL.
+# Change credentials before any non-local deployment.
 services:
   api:
     build: .
@@ -11,6 +12,44 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  capture-service:
+    build:
+      context: .
+      dockerfile: capture_service/Dockerfile
+    environment:
+      CAPTURE_GRPC_HOST: 0.0.0.0
+      CAPTURE_GRPC_PORT: 50051
+      CAPTURE_CAMERA_SOURCE: ${CAPTURE_CAMERA_SOURCE:-rtsp://Linhchi:linhchi%40123@192.168.10.162:554/stream1}
+      CAPTURE_DRY_RUN: ${CAPTURE_DRY_RUN:-false}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: mushroom-images
+    ports:
+      - "50051:50051"
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  minio:
+    image: pgsty/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - minio_data:/data
+
   db:
     image: postgres:17-alpine
     environment:
@@ -25,5 +64,7 @@ services:
       retries: 10
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
 volumes:
   postgres_data:
+  minio_data:
