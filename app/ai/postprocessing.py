@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import cv2
 import numpy as np
 
-from app.schemas.mushroom import MushroomStage
+from app.schemas.enums import MushroomStage
 
 # Biological baseline remaining-days windows for Ganoderma lucidum (total cycle ~35 days).
 STAGE_WINDOWS_DAYS: dict[MushroomStage, tuple[int, int]] = {

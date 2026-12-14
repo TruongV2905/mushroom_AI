@@ -9,7 +9,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.security import require_write_api_key
 from app.dependencies import get_analysis_service
-from app.schemas.analysis import AnalysisRecordPage, AnalysisResult, ImageInfo
+from app.schemas.response import AnalysisRecordPage, AnalysisResult, ImageInfo
 from app.services.analysis_service import AnalysisService
 
 router = APIRouter(prefix="/mushrooms", tags=["AI Analysis"])

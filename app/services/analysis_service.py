@@ -3,25 +3,33 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from app.ai.inference import MushroomDetector
 from app.ai.postprocessing import GrowthSample
 from app.ai.qr_locator import QRInfo
+from app.ai.visualizer import save_analysis_images
 from app.core.exceptions import AppError
 from app.models.analysis_record import AnalysisRecord
 from app.models.mushroom import Mushroom, utc_now
 from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.mushroom_repository import MushroomRepository
-from app.schemas.analysis import AnalysisRecordPage, AnalysisResult, ImageInfo
-from app.schemas.mushroom import MushroomStage
+from app.schemas.enums import MushroomStage
+from app.schemas.response import AnalysisRecordPage, AnalysisResult, ImageInfo
 
 
 class AnalysisService:
-    def __init__(self, db: Session, detector: MushroomDetector) -> None:
+    def __init__(
+        self,
+        db: Session,
+        detector: MushroomDetector,
+        uploads_dir: str | Path | None = None,
+    ) -> None:
         self.db = db
         self.detector = detector
+        self.uploads_dir = uploads_dir
         self.mushroom_repo = MushroomRepository(db)
         self.analysis_repo = AnalysisRepository(db)
 
@@ -95,14 +103,34 @@ class AnalysisService:
             for rec in prior_records
         ]
 
+        qr_for_draw = predetected_qr
+        if qr_for_draw is None:
+            qr_for_draw = self.detector.detect_qr_from_bytes(image_bytes)
+
         result = self.detector.predict(
             mushroom_id=mushroom.id,
             image_bytes=image_bytes,
             image=image_info,
             fruiting_started_at=mushroom.fruiting_started_at,
             history=history,
-            predetected_qr=predetected_qr,
+            predetected_qr=qr_for_draw,
         )
+
+        original_url: str | None = None
+        annotated_url: str | None = None
+        if self.uploads_dir is not None:
+            original_url, annotated_url = save_analysis_images(
+                image_bytes=image_bytes,
+                result=result,
+                uploads_dir=self.uploads_dir,
+                qr_info=qr_for_draw,
+            )
+            result = result.model_copy(
+                update={
+                    "original_image_url": original_url,
+                    "annotated_image_url": annotated_url,
+                }
+            )
 
         record = AnalysisRecord(
             mushroom_id=mushroom.id,
@@ -120,6 +148,8 @@ class AnalysisService:
             image_width=image_info.width,
             image_height=image_info.height,
             image_format=image_info.format,
+            original_image_url=original_url,
+            annotated_image_url=annotated_url,
             model_version=result.model_version,
         )
         self.analysis_repo.add(record)

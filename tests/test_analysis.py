@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -15,9 +16,11 @@ from app.ai.postprocessing import (
     measure_white_rim_ratio,
 )
 from app.ai.qr_locator import QRInfo, _build_qr_info, select_detection_relative_to_qr
+from app.ai.visualizer import save_analysis_images
 from app.dependencies import get_detector
 from app.main import app
-from app.schemas.mushroom import MushroomStage
+from app.schemas.enums import MushroomStage
+from app.schemas.response import AnalysisResult, DetectionBox, ImageInfo
 
 
 def _make_png_bytes(width: int = 320, height: int = 240) -> bytes:
@@ -54,19 +57,23 @@ class FakeConfiguredDetector(MushroomDetector):
 
 
 def test_upload_returns_explicit_model_placeholder(client: TestClient) -> None:
-    created = client.post(
-        "/api/v1/mushrooms", json={"code": "LC-100", "name": "Bag 100"}
-    ).json()
-    image_bytes = BytesIO()
-    Image.new("RGB", (32, 20)).save(image_bytes, format="PNG")
-    result = client.post(
-        f"/api/v1/mushrooms/{created['id']}/analyze-image",
-        files={"file": ("sample.png", image_bytes.getvalue(), "image/png")},
-    )
-    assert result.status_code == 200, result.text
-    assert result.json()["image"]["width"] == 32
-    assert result.json()["analysis_status"] == "MODEL_NOT_CONFIGURED"
-    assert result.json()["days_until_harvest"] is None
+    app.dependency_overrides[get_detector] = lambda: MushroomDetector(weights_path="")
+    try:
+        created = client.post(
+            "/api/v1/mushrooms", json={"code": "LC-100", "name": "Bag 100"}
+        ).json()
+        image_bytes = BytesIO()
+        Image.new("RGB", (32, 20)).save(image_bytes, format="PNG")
+        result = client.post(
+            f"/api/v1/mushrooms/{created['id']}/analyze-image",
+            files={"file": ("sample.png", image_bytes.getvalue(), "image/png")},
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["image"]["width"] == 32
+        assert result.json()["analysis_status"] == "MODEL_NOT_CONFIGURED"
+        assert result.json()["days_until_harvest"] is None
+    finally:
+        app.dependency_overrides.pop(get_detector, None)
 
 
 def test_invalid_image(client: TestClient) -> None:
@@ -163,6 +170,34 @@ def test_harvest_estimator_uses_visual_and_growth_trend() -> None:
     assert trend.estimation_method == "GROWTH_TREND"
     assert trend.growth_rate_cm_per_day == 0.5
     assert trend.days_until_harvest == 8  # (11 - 7) / 0.5 = 8 days
+
+
+def test_save_analysis_images_writes_original_and_annotated(tmp_path: Path) -> None:
+    raw = _make_png_bytes(320, 240)
+    result = AnalysisResult(
+        mushroom_id=7,
+        image=ImageInfo(width=320, height=240, format="PNG"),
+        analysis_status="COMPLETED",
+        stage=MushroomStage.HARVEST_READY,
+        confidence=0.91,
+        white_rim_ratio=0.03,
+        harvest_ready=True,
+        days_until_harvest=0,
+        detections=[
+            DetectionBox(
+                label="harvest_ready",
+                mapped_stage=MushroomStage.HARVEST_READY,
+                confidence=0.91,
+                bbox_xyxy=(40.0, 50.0, 220.0, 200.0),
+                is_target=True,
+            )
+        ],
+    )
+    orig_url, ann_url = save_analysis_images(raw, result, uploads_dir=tmp_path)
+    assert orig_url is not None and orig_url.startswith("/uploads/analyses/mushroom_7/")
+    assert ann_url is not None and ann_url.endswith("_annotated.jpg")
+    assert (tmp_path / orig_url.removeprefix("/uploads/")).is_file()
+    assert (tmp_path / ann_url.removeprefix("/uploads/")).is_file()
 
 
 # ---------------------------------------------------------------------------

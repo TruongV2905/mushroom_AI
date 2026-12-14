@@ -33,6 +33,8 @@ class AnalysisRecord(Base):
     image_width: Mapped[int] = mapped_column(Integer, nullable=False)
     image_height: Mapped[int] = mapped_column(Integer, nullable=False)
     image_format: Mapped[str] = mapped_column(String(10), nullable=False)
+    original_image_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    annotated_image_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     model_version: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False

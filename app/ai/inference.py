@@ -24,7 +24,7 @@ from app.ai.qr_locator import (
     detect_qr,
     select_detection_relative_to_qr,
 )
-from app.schemas.analysis import AnalysisResult, DetectionBox, ImageInfo
+from app.schemas.response import AnalysisResult, DetectionBox, ImageInfo
 
 logger = logging.getLogger(__name__)
 

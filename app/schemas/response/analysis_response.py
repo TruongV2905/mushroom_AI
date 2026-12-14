@@ -1,11 +1,11 @@
-"""AI inference and growth-history response contracts."""
+"""Response DTOs for AI inference and growth history."""
 
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.mushroom import MushroomStage
+from app.schemas.enums import MushroomStage
 
 
 class ImageInfo(BaseModel):
@@ -43,6 +43,8 @@ class AnalysisResult(BaseModel):
     harvest_window_days: tuple[int, int] | None = None
     estimation_method: str | None = None
     detections: list[DetectionBox] = Field(default_factory=list)
+    original_image_url: str | None = None
+    annotated_image_url: str | None = None
     model_version: str | None = None
     reason: str = "No validated AI model has been configured yet."
 
@@ -60,6 +62,8 @@ class AnalysisRecordRead(BaseModel):
     harvest_ready: bool | None
     days_until_harvest: int | None
     estimation_method: str | None
+    original_image_url: str | None = None
+    annotated_image_url: str | None = None
     model_version: str | None
     created_at: datetime
 

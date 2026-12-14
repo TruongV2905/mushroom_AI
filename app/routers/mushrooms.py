@@ -5,12 +5,8 @@ from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.core.security import require_write_api_key
 from app.dependencies import get_mushroom_service
-from app.schemas.mushroom import (
-    MushroomCreate,
-    MushroomPage,
-    MushroomRead,
-    MushroomUpdate,
-)
+from app.schemas.request import MushroomCreate, MushroomUpdate
+from app.schemas.response import MushroomPage, MushroomRead
 from app.services.mushroom_service import MushroomService
 
 router = APIRouter(prefix="/mushrooms", tags=["Mushrooms"])

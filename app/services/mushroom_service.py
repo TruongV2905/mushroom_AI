@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AppError
 from app.models.mushroom import Mushroom
 from app.repositories.mushroom_repository import MushroomRepository
-from app.schemas.mushroom import MushroomCreate, MushroomPage, MushroomUpdate
+from app.schemas.request import MushroomCreate, MushroomUpdate
+from app.schemas.response import MushroomPage
 
 
 class MushroomService:

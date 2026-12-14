@@ -37,4 +37,6 @@ def get_analysis_service(
     db: Annotated[Session, Depends(get_db)],
     detector: Annotated[MushroomDetector, Depends(get_detector)],
 ) -> AnalysisService:
-    return AnalysisService(db=db, detector=detector)
+    settings = get_settings()
+    uploads_dir = settings.uploads_dir if settings.save_analysis_images else None
+    return AnalysisService(db=db, detector=detector, uploads_dir=uploads_dir)

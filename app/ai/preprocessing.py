@@ -4,7 +4,7 @@ from io import BytesIO
 
 from PIL import Image, UnidentifiedImageError
 
-from app.schemas.analysis import ImageInfo
+from app.schemas.response import ImageInfo
 
 
 class InvalidImageError(ValueError):

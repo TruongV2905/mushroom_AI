@@ -19,3 +19,4 @@ model_weights/
 *.pt
 *.onnx
 .DS_Store
+.agents/

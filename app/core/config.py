@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     qr_mushroom_direction: Literal["below", "left", "right", "above"] = "below"
     qr_depth_scale_factor: float = Field(default=1.0, gt=0.2, le=2.0)
     harvest_target_diameter_cm: float = Field(default=11.0, gt=2.0, le=40.0)
+    save_analysis_images: bool = True
+    uploads_dir: str = "uploads"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
