@@ -57,6 +57,7 @@ def build_runtime(
                 device=settings.model_device,
                 edge_margin_px=settings.capture_edge_margin_px,
                 min_box_size_px=settings.capture_min_box_size_px,
+                min_box_size_ratio=settings.capture_min_box_size_ratio,
                 roi=settings.resolved_roi,
                 draw_roi=settings.capture_draw_roi,
                 jpeg_quality=settings.capture_jpeg_quality,
@@ -79,8 +80,11 @@ def build_runtime(
                     username=ptz_user,
                     password=ptz_pass,
                     profile_token=settings.capture_ptz_profile_token,
+                    mode=settings.capture_ptz_mode,
+                    preset_tokens=settings.resolved_preset_tokens,
                     tilt_speed=settings.capture_ptz_tilt_speed,
                     move_duration_seconds=settings.capture_ptz_move_duration_seconds,
+                    reset_down_duration_seconds=settings.capture_ptz_reset_down_duration_seconds,
                     http_timeout_seconds=settings.capture_ptz_http_timeout_seconds,
                 )
             else:
@@ -104,10 +108,8 @@ def build_runtime(
         default_bucket=settings.minio_bucket,
         detector=detector,
         tilt_controller=tilt_controller,
-        detect_timeout_seconds=settings.capture_detect_timeout_seconds,
-        detect_poll_interval_seconds=settings.capture_detect_poll_interval_seconds,
+        num_positions=settings.capture_ptz_positions,
         tilt_settle_seconds=settings.capture_ptz_settle_seconds,
-        tilt_pattern=settings.resolved_tilt_pattern,
         draw_bbox=settings.capture_draw_bbox,
     )
     return camera, storage, servicer
@@ -148,14 +150,15 @@ def serve(settings: CaptureServiceSettings | None = None) -> None:
     server.start()
     logger.info(
         "Capture Service gRPC listening on %s "
-        "(camera=%s, minio=%s, bucket=%s, yolo_ready=%s, ptz=%s, timeout=%.1fs, dry_run=%s)",
+        "(camera=%s, minio=%s, bucket=%s, yolo_ready=%s, ptz=%s, mode=%s, positions=%d, dry_run=%s)",
         bind_addr,
         cfg.resolved_camera_source,
         cfg.minio_endpoint,
         cfg.minio_bucket,
         servicer.detector.is_ready if servicer.detector else False,
         servicer.tilt_controller.is_enabled,
-        cfg.capture_detect_timeout_seconds,
+        cfg.capture_ptz_mode,
+        cfg.capture_ptz_positions,
         cfg.capture_dry_run,
     )
 

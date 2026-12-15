@@ -1,33 +1,43 @@
-"""gRPC servicer implementing CaptureAndUpload (Camera + YOLO + ONVIF PTZ -> MinIO)."""
+"""gRPC servicer implementing CaptureAndUpload (4-position shortest-path PTZ + YOLO -> MinIO)."""
 
 from __future__ import annotations
 
 import logging
 import time
+from threading import Lock
 
 import grpc
 
 from app.grpc.generated import capture_pb2, capture_pb2_grpc
 from app.grpc.server.camera import CameraStream, CameraStreamError
 from app.grpc.server.detector import FrameMushroomDetector
-from app.grpc.server.ptz import CameraTiltController, NoOpTiltController, TiltDirection
+from app.grpc.server.ptz import CameraTiltController, NoOpTiltController
 from app.grpc.server.storage import ObjectStorage, StorageUploadError
 
 logger = logging.getLogger(__name__)
 
-# Sweep both up (2 steps for tall mushrooms/low start) and down (4 steps from high start) within 4s.
-_DEFAULT_TILT_PATTERN: tuple[TiltDirection, ...] = (
-    "up",
-    "up",
-    "down",
-    "down",
-    "down",
-    "down",
-)
+
+def build_shortest_visit_order(current_pos: int, num_positions: int = 4) -> list[int]:
+    """Return the shortest-travel order visiting all positions 1..N starting at `current_pos`.
+
+    For N=4:
+      - pos=1 -> [1, 2, 3, 4] (3 steps up)
+      - pos=2 -> [2, 1, 3, 4] (down 1 to 1, then up to 3, 4; 4 steps continuous / 3 jumps preset)
+      - pos=3 -> [3, 4, 2, 1] (up 1 to 4, then down to 2, 1; 4 steps continuous / 3 jumps preset)
+      - pos=4 -> [4, 3, 2, 1] (3 steps down)
+    """
+    n = max(1, num_positions)
+    pos = max(1, min(n, current_pos))
+    dist_low = pos - 1
+    dist_high = n - pos
+
+    if dist_low <= dist_high:
+        return list(range(pos, 0, -1)) + list(range(pos + 1, n + 1))
+    return list(range(pos, n + 1)) + list(range(pos - 1, 0, -1))
 
 
 class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
-    """Handles gRPC requests: YOLO-gated capture with ONVIF tilt & timeout, then uploads to MinIO."""
+    """Handles gRPC CaptureAndUpload: YOLO-gated 4-position shortest-path PTZ -> MinIO."""
 
     def __init__(
         self,
@@ -36,10 +46,8 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
         default_bucket: str = "mushroom-images",
         detector: FrameMushroomDetector | None = None,
         tilt_controller: CameraTiltController | None = None,
-        detect_timeout_seconds: float = 4.0,
-        detect_poll_interval_seconds: float = 0.15,
-        tilt_settle_seconds: float = 0.30,
-        tilt_pattern: tuple[TiltDirection, ...] = _DEFAULT_TILT_PATTERN,
+        num_positions: int = 4,
+        tilt_settle_seconds: float = 1.2,
         draw_bbox: bool = True,
     ) -> None:
         self.camera = camera
@@ -47,65 +55,99 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
         self.default_bucket = default_bucket
         self.detector = detector
         self.tilt_controller: CameraTiltController = tilt_controller or NoOpTiltController()
-        self.detect_timeout_seconds = max(0.1, detect_timeout_seconds)
-        self.detect_poll_interval_seconds = max(0.0, detect_poll_interval_seconds)
+        self.num_positions = max(1, num_positions)
         self.tilt_settle_seconds = max(0.0, tilt_settle_seconds)
-        self.tilt_pattern = tilt_pattern or _DEFAULT_TILT_PATTERN
         self.draw_bbox = draw_bbox
 
-    def _capture_with_yolo_and_tilt(
-        self, label: str
-    ) -> tuple[bytes, bool, int, bool, int]:
-        """Search for a mushroom using YOLO + vertical camera tilt until detected or timeout.
+        self._pos_lock = Lock()
+        self._current_pos: int = 1
+        self._position_initialized: bool = False
+
+    @property
+    def current_pos(self) -> int:
+        with self._pos_lock:
+            return self._current_pos
+
+    def _capture_with_yolo_and_positions(
+        self, label: str, step_index: int
+    ) -> tuple[bytes, bool, int, int, int]:
+        """Search all `num_positions` along shortest path from current position (no timeout).
+
+        Resets camera to position 1 at the beginning of each scan (`step_index == 1`) or on first use.
 
         Returns:
-            (jpeg_bytes, mushroom_detected, detection_count, timed_out, tilt_moves)
+            (jpeg_bytes, mushroom_detected, detection_count, tilt_moves, final_pos)
         """
         assert self.detector is not None
-        deadline = time.monotonic() + self.detect_timeout_seconds
-        last_jpeg: bytes | None = None
-        tilt_moves = 0
 
-        while True:
+        if not self.tilt_controller.is_enabled:
             jpeg_bytes = self.camera.grab_jpeg(label=label)
-            last_jpeg = jpeg_bytes
-
             det_result = self.detector.detect(jpeg_bytes, draw_bbox=self.draw_bbox)
             if det_result.count > 0:
-                upload_bytes = det_result.annotated_jpeg or jpeg_bytes
-                return upload_bytes, True, det_result.count, False, tilt_moves
+                return det_result.annotated_jpeg or jpeg_bytes, True, det_result.count, 0, 1
+            return self.detector.annotate_timeout_frame(jpeg_bytes), False, 0, 0, 1
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return self.detector.annotate_timeout_frame(last_jpeg), False, 0, True, tilt_moves
+        with self._pos_lock:
+            tilt_moves = 0
+            # Reset to position 1 at the start of every new scan session (step_index == 1)
+            if step_index == 1 or not self._position_initialized:
+                logger.info(
+                    "Resetting camera to position 1 before step %d (%s)",
+                    step_index,
+                    label,
+                )
+                self.tilt_controller.move_to_position(1, current_pos=None)
+                self._current_pos = 1
+                self._position_initialized = True
+                if self.tilt_settle_seconds > 0:
+                    # Full reset may traverse the entire vertical range; allow extra settle time.
+                    time.sleep(self.tilt_settle_seconds + 0.5)
 
-            if self.tilt_controller.is_enabled:
-                direction = self.tilt_pattern[tilt_moves % len(self.tilt_pattern)]
-                tilt_moves += 1
-                self.tilt_controller.tilt(direction)
+            visit_order = build_shortest_visit_order(self._current_pos, self.num_positions)
+            logger.info(
+                "Step %d search plan from pos=%d -> %s",
+                step_index,
+                self._current_pos,
+                visit_order,
+            )
 
-                settle = min(self.tilt_settle_seconds, max(0.0, deadline - time.monotonic()))
-                if settle > 0:
-                    time.sleep(settle)
+            last_jpeg: bytes | None = None
+            for target_pos in visit_order:
+                if target_pos != self._current_pos:
+                    prev_pos = self._current_pos
+                    self.tilt_controller.move_to_position(
+                        target_pos,
+                        current_pos=prev_pos,
+                    )
+                    self._current_pos = target_pos
+                    tilt_moves += 1
+                    if self.tilt_settle_seconds > 0:
+                        jump_steps = abs(target_pos - prev_pos)
+                        extra_s = 0.4 * max(0, jump_steps - 1)
+                        time.sleep(self.tilt_settle_seconds + extra_s)
 
-                if time.monotonic() >= deadline:
-                    # Inspect the freshly settled frame once before exiting on timeout.
-                    try:
-                        final_jpeg = self.camera.grab_jpeg(label=label)
-                        last_jpeg = final_jpeg
-                        final_result = self.detector.detect(final_jpeg, draw_bbox=self.draw_bbox)
-                        if final_result.count > 0:
-                            upload_bytes = final_result.annotated_jpeg or final_jpeg
-                            return upload_bytes, True, final_result.count, False, tilt_moves
-                    except CameraStreamError:
-                        pass
-                    return self.detector.annotate_timeout_frame(last_jpeg), False, 0, True, tilt_moves
-            else:
-                sleep_s = min(self.detect_poll_interval_seconds, remaining)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-                if time.monotonic() >= deadline:
-                    return self.detector.annotate_timeout_frame(last_jpeg), False, 0, True, tilt_moves
+                jpeg_bytes = self.camera.grab_jpeg(label=label)
+                last_jpeg = jpeg_bytes
+
+                det_result = self.detector.detect(jpeg_bytes, draw_bbox=self.draw_bbox)
+                if det_result.count > 0:
+                    upload_bytes = det_result.annotated_jpeg or jpeg_bytes
+                    return (
+                        upload_bytes,
+                        True,
+                        det_result.count,
+                        tilt_moves,
+                        self._current_pos,
+                    )
+
+            assert last_jpeg is not None
+            return (
+                self.detector.annotate_timeout_frame(last_jpeg),
+                False,
+                0,
+                tilt_moves,
+                self._current_pos,
+            )
 
     def CaptureAndUpload(
         self,
@@ -125,15 +167,18 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
                     jpeg_bytes,
                     mushroom_detected,
                     detection_count,
-                    timed_out,
                     tilt_moves,
-                ) = self._capture_with_yolo_and_tilt(label=label)
+                    final_pos,
+                ) = self._capture_with_yolo_and_positions(
+                    label=label,
+                    step_index=request.step_index,
+                )
             else:
                 jpeg_bytes = self.camera.grab_jpeg(label=label)
                 mushroom_detected = False
                 detection_count = 0
-                timed_out = False
                 tilt_moves = 0
+                final_pos = self.current_pos
 
             uploaded = self.storage.upload_jpeg(
                 bucket=bucket,
@@ -143,14 +188,15 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             logger.info(
                 "Captured & uploaded %s/%s (%d bytes) in %.1fms "
-                "[detected=%s count=%d timed_out=%s tilts=%d]",
+                "[detected=%s count=%d pos=%d/%d moves=%d]",
                 uploaded.bucket,
                 uploaded.object_key,
                 uploaded.size_bytes,
                 elapsed_ms,
                 mushroom_detected,
                 detection_count,
-                timed_out,
+                final_pos,
+                self.num_positions,
                 tilt_moves,
             )
             return capture_pb2.CaptureResponse(
@@ -162,7 +208,7 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
                 error_message="",
                 mushroom_detected=mushroom_detected,
                 detection_count=detection_count,
-                timed_out=timed_out,
+                timed_out=False,
             )
         except (CameraStreamError, StorageUploadError, Exception) as exc:
             logger.error(
@@ -197,7 +243,7 @@ class CaptureServiceServicer(capture_pb2_grpc.CaptureServiceServicer):
             msg = (
                 f"Camera stream and MinIO storage are ready "
                 f"(yolo_ready={yolo_ready}, ptz_enabled={ptz_enabled}, "
-                f"timeout={self.detect_timeout_seconds:.1f}s)"
+                f"positions={self.num_positions}, current_pos={self.current_pos})"
             )
         elif not camera_ready and not minio_ready:
             msg = "Both camera stream and MinIO storage are not ready"

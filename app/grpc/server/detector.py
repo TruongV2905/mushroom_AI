@@ -86,9 +86,10 @@ def filter_detections(
     height: int,
     edge_margin_px: int = 0,
     min_box_size_px: int = 0,
+    min_box_size_ratio: float = 0.0,
     roi: RoiBox | None = None,
 ) -> tuple[list[RawDetection], list[tuple[RawDetection, str]]]:
-    """Filter detections by ROI, minimum box size, and edge margin.
+    """Filter detections by ROI, minimum box size (px & ratio), and edge margin.
 
     Returns:
         (kept_detections, list_of_(skipped_detection, reason))
@@ -101,6 +102,8 @@ def filter_detections(
         if roi is not None and not roi.is_full_frame
         else None
     )
+    min_w_px = max(float(min_box_size_px), min_box_size_ratio * width)
+    min_h_px = max(float(min_box_size_px), min_box_size_ratio * height)
 
     kept: list[RawDetection] = []
     skipped: list[tuple[RawDetection, str]] = []
@@ -111,8 +114,10 @@ def filter_detections(
         cx = (x1 + x2) * 0.5
         cy = (y1 + y2) * 0.5
 
-        if min_box_size_px > 0 and (box_w < min_box_size_px or box_h < min_box_size_px):
-            skipped.append((det, f"too_small({int(box_w)}x{int(box_h)}<{min_box_size_px}px)"))
+        if (min_w_px > 0 and box_w < min_w_px) or (min_h_px > 0 and box_h < min_h_px):
+            skipped.append(
+                (det, f"too_small({int(box_w)}x{int(box_h)}<{int(min_w_px)}x{int(min_h_px)}px)")
+            )
             continue
 
         if roi_rect is not None:
@@ -231,10 +236,11 @@ class YoloFrameDetector(FrameMushroomDetector):
     def __init__(
         self,
         weights_path: str,
-        conf_threshold: float = 0.55,
+        conf_threshold: float = 0.62,
         device: str = "auto",
-        edge_margin_px: int = 15,
+        edge_margin_px: int = 0,
         min_box_size_px: int = 50,
+        min_box_size_ratio: float = 0.07,
         roi: RoiBox | None = None,
         draw_roi: bool = True,
         jpeg_quality: int = 92,
@@ -246,6 +252,7 @@ class YoloFrameDetector(FrameMushroomDetector):
         )
         self.edge_margin_px = max(0, edge_margin_px)
         self.min_box_size_px = max(0, min_box_size_px)
+        self.min_box_size_ratio = max(0.0, min_box_size_ratio)
         self.roi = roi
         self.draw_roi = draw_roi
         self.jpeg_quality = jpeg_quality
@@ -269,6 +276,7 @@ class YoloFrameDetector(FrameMushroomDetector):
             height=h,
             edge_margin_px=self.edge_margin_px,
             min_box_size_px=self.min_box_size_px,
+            min_box_size_ratio=self.min_box_size_ratio,
             roi=self.roi,
         )
         if skipped:

@@ -1,4 +1,4 @@
-"""Camera PTZ tilt controller (ONVIF for Tapo C222 + extensible interface)."""
+"""Camera PTZ vertical controller supporting ONVIF Preset (GotoPreset) and ContinuousMove."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from typing import Literal
 logger = logging.getLogger(__name__)
 
 TiltDirection = Literal["up", "down"]
+PtzMode = Literal["preset", "continuous"]
 
 _SOAP_ENV_NS = "http://www.w3.org/2003/05/soap-envelope"
 _WSSE_NS = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"
@@ -31,7 +32,7 @@ _BASE64_ENC_TYPE = (
 
 
 class CameraTiltController(ABC):
-    """Abstract vertical tilt interface (ONVIF now; easily swappable for ESP32/servo later)."""
+    """Abstract vertical tilt interface (ONVIF Preset / ContinuousMove; swappable for ESP32)."""
 
     @property
     @abstractmethod
@@ -44,7 +45,18 @@ class CameraTiltController(ABC):
         direction: TiltDirection,
         duration_seconds: float | None = None,
     ) -> bool:
-        """Tilt camera up or down for a short step. Returns True if command succeeded."""
+        """Tilt camera up or down for a short duration. Returns True if command succeeded."""
+
+    @abstractmethod
+    def move_to_position(
+        self,
+        target_pos: int,
+        current_pos: int | None = None,
+    ) -> bool:
+        """Move camera to discrete vertical position `target_pos` (1 = lowest .. N = highest).
+
+        When `current_pos` is None and `target_pos == 1`, performs a full reset to position 1.
+        """
 
     @abstractmethod
     def stop(self) -> None:
@@ -65,6 +77,13 @@ class NoOpTiltController(CameraTiltController):
         self,
         direction: TiltDirection,
         duration_seconds: float | None = None,
+    ) -> bool:
+        return False
+
+    def move_to_position(
+        self,
+        target_pos: int,
+        current_pos: int | None = None,
     ) -> bool:
         return False
 
@@ -117,7 +136,7 @@ def _xml_escape(value: str) -> str:
 
 
 class OnvifTiltController(CameraTiltController):
-    """Pure-Python ONVIF SOAP PTZ tilt controller tailored for Tapo C222 (port 2020)."""
+    """Pure-Python ONVIF SOAP PTZ controller for Tapo C222 (Preset + ContinuousMove modes)."""
 
     def __init__(
         self,
@@ -126,16 +145,25 @@ class OnvifTiltController(CameraTiltController):
         username: str = "",
         password: str = "",
         profile_token: str = "",
-        tilt_speed: float = 0.5,
-        move_duration_seconds: float = 0.25,
+        mode: PtzMode = "preset",
+        preset_tokens: tuple[str, ...] = (),
+        tilt_speed: float = 0.8,
+        move_duration_seconds: float = 0.35,
+        reset_down_duration_seconds: float = 1.6,
         http_timeout_seconds: float = 1.5,
     ) -> None:
         self.host = host.strip()
         self.port = port
         self.username = username
         self.password = password
+        self.mode: PtzMode = mode
+        self._configured_presets: tuple[str, ...] = tuple(
+            t.strip() for t in preset_tokens if t.strip()
+        )
+        self._discovered_presets: tuple[str, ...] = ()
         self.tilt_speed = max(0.05, min(1.0, abs(tilt_speed)))
         self.move_duration_seconds = max(0.05, move_duration_seconds)
+        self.reset_down_duration_seconds = max(0.2, reset_down_duration_seconds)
         self.http_timeout_seconds = max(0.2, http_timeout_seconds)
         self._profile_token = profile_token.strip()
         self._media_url = f"http://{self.host}:{self.port}/onvif/media_service"
@@ -203,6 +231,97 @@ class OnvifTiltController(CameraTiltController):
         self._profile_token = "profile_1"
         return self._profile_token
 
+    def get_presets(self) -> list[tuple[str, str]]:
+        """Query camera ONVIF GetPresets and return list of (token, name)."""
+        if not self.is_enabled:
+            return []
+        token = self._resolve_profile_token()
+        body = (
+            '<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+            f"<ProfileToken>{_xml_escape(token)}</ProfileToken>"
+            "</GetPresets>"
+        )
+        presets: list[tuple[str, str]] = []
+        try:
+            raw = self._post_soap(
+                self._ptz_url,
+                body,
+                "http://www.onvif.org/ver20/ptz/wsdl/GetPresets",
+            )
+            root = ET.fromstring(raw)
+            for elem in root.iter():
+                if elem.tag.endswith("Preset") and "token" in elem.attrib:
+                    preset_token = elem.attrib["token"]
+                    name = ""
+                    for child in elem:
+                        if child.tag.endswith("Name") and child.text:
+                            name = child.text.strip()
+                            break
+                    presets.append((preset_token, name))
+        except Exception as exc:
+            logger.warning(
+                "ONVIF GetPresets failed on %s:%d: %s",
+                self.host,
+                self.port,
+                exc,
+            )
+        return presets
+
+    def _resolve_preset_token_for_pos(self, pos: int) -> str | None:
+        idx = pos - 1
+        if idx < 0:
+            return None
+        if self._configured_presets:
+            return self._configured_presets[idx] if idx < len(self._configured_presets) else None
+        if not self._discovered_presets:
+            presets = self.get_presets()
+            if presets:
+                self._discovered_presets = tuple(tok for tok, _ in presets)
+                logger.info(
+                    "Discovered %d ONVIF preset(s) on %s:%d: %s",
+                    len(presets),
+                    self.host,
+                    self.port,
+                    presets,
+                )
+        if idx < len(self._discovered_presets):
+            return self._discovered_presets[idx]
+        return None
+
+    def goto_preset(self, preset_token: str) -> bool:
+        """Move camera directly to a saved ONVIF Preset token."""
+        if not self.is_enabled:
+            return False
+        profile_token = self._resolve_profile_token()
+        body = (
+            '<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+            f"<ProfileToken>{_xml_escape(profile_token)}</ProfileToken>"
+            f"<PresetToken>{_xml_escape(preset_token)}</PresetToken>"
+            "</GotoPreset>"
+        )
+        try:
+            self._post_soap(
+                self._ptz_url,
+                body,
+                "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+            )
+            logger.info(
+                "ONVIF GotoPreset token='%s' on %s:%d",
+                preset_token,
+                self.host,
+                self.port,
+            )
+            return True
+        except (urllib.error.URLError, TimeoutError, OSError, Exception) as exc:
+            logger.warning(
+                "ONVIF GotoPreset token='%s' failed on %s:%d: %s",
+                preset_token,
+                self.host,
+                self.port,
+                exc,
+            )
+            return False
+
     def tilt(
         self,
         direction: TiltDirection,
@@ -252,6 +371,43 @@ class OnvifTiltController(CameraTiltController):
                 exc,
             )
             return False
+
+    def move_to_position(
+        self,
+        target_pos: int,
+        current_pos: int | None = None,
+    ) -> bool:
+        if not self.is_enabled:
+            return False
+
+        if self.mode == "preset":
+            preset_token = self._resolve_preset_token_for_pos(target_pos)
+            if preset_token is not None:
+                return self.goto_preset(preset_token)
+            logger.warning(
+                "ONVIF preset for pos=%d not found on %s:%d; falling back to ContinuousMove.",
+                target_pos,
+                self.host,
+                self.port,
+            )
+
+        # ContinuousMove mode (or fallback when preset is unavailable)
+        if current_pos is None:
+            if target_pos <= 1:
+                logger.info(
+                    "ONVIF reset to position 1 (down %.2fs) on %s:%d",
+                    self.reset_down_duration_seconds,
+                    self.host,
+                    self.port,
+                )
+                return self.tilt("down", duration_seconds=self.reset_down_duration_seconds)
+            return self.tilt("up", duration_seconds=self.move_duration_seconds * (target_pos - 1))
+
+        delta = target_pos - current_pos
+        if delta == 0:
+            return True
+        direction: TiltDirection = "up" if delta > 0 else "down"
+        return self.tilt(direction, duration_seconds=self.move_duration_seconds * abs(delta))
 
     def stop(self) -> None:
         if not self.is_enabled:

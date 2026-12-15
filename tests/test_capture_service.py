@@ -1,11 +1,13 @@
-"""Tests for standalone gRPC Capture Service (camera + YOLO + ONVIF PTZ + MinIO + health check)."""
+"""Tests for standalone gRPC Capture Service (4-position shortest-path PTZ + YOLO + MinIO)."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 
+import cv2
 import grpc
+import numpy as np
 from PIL import Image
 
 from app.ai.postprocessing import RawDetection
@@ -25,7 +27,7 @@ from app.grpc.server.ptz import (
     build_wsse_header,
     parse_rtsp_credentials,
 )
-from app.grpc.server.service import CaptureServiceServicer
+from app.grpc.server.service import CaptureServiceServicer, build_shortest_visit_order
 from app.grpc.server.storage import InMemoryObjectStorage
 
 
@@ -46,11 +48,11 @@ class _SequenceDetector(FrameMushroomDetector):
         return self._counts[idx]
 
 
-class _RecordingTiltController(CameraTiltController):
-    """Records all vertical tilt directions issued during search."""
+class _RecordingPositionController(CameraTiltController):
+    """Records every (target_pos, current_pos) move issued during 4-position search."""
 
     def __init__(self) -> None:
-        self.moves: list[TiltDirection] = []
+        self.moves: list[tuple[int, int | None]] = []
 
     @property
     def is_enabled(self) -> bool:
@@ -61,11 +63,25 @@ class _RecordingTiltController(CameraTiltController):
         direction: TiltDirection,
         duration_seconds: float | None = None,
     ) -> bool:
-        self.moves.append(direction)
+        return True
+
+    def move_to_position(
+        self,
+        target_pos: int,
+        current_pos: int | None = None,
+    ) -> bool:
+        self.moves.append((target_pos, current_pos))
         return True
 
     def stop(self) -> None:
         return None
+
+
+def test_shortest_visit_order_for_all_four_positions() -> None:
+    assert build_shortest_visit_order(1, 4) == [1, 2, 3, 4]
+    assert build_shortest_visit_order(2, 4) == [2, 1, 3, 4]
+    assert build_shortest_visit_order(3, 4) == [3, 4, 2, 1]
+    assert build_shortest_visit_order(4, 4) == [4, 3, 2, 1]
 
 
 def test_capture_service_grpc_upload_and_health_check() -> None:
@@ -136,64 +152,63 @@ def test_capture_service_returns_false_on_camera_error() -> None:
     camera.stop()
 
 
-def test_capture_service_yolo_detects_after_tilt() -> None:
+def test_capture_service_reset_and_shortest_path_across_steps() -> None:
     camera = DryRunCaptureCamera()
     camera.start()
     storage = InMemoryObjectStorage()
-    detector = _SequenceDetector([0, 0, 2])
-    tilt = _RecordingTiltController()
+    # Step 1 (from reset pos 1): [1=0, 2=2] -> detects at pos 2, stops early!
+    # Step 2 (from pos 2 -> [2, 1, 3, 4]): [2=0, 1=0, 3=1] -> detects at pos 3!
+    # Step 3 (from pos 3 -> [3, 4, 2, 1]): [3=0, 4=0, 2=0, 1=0] -> all 4 checked, detected=False!
+    detector = _SequenceDetector([0, 2, 0, 0, 1, 0, 0, 0, 0])
+    ptz = _RecordingPositionController()
 
     servicer = CaptureServiceServicer(
         camera=camera,
         storage=storage,
         default_bucket="mushroom-images",
         detector=detector,
-        tilt_controller=tilt,
-        detect_timeout_seconds=4.0,
-        tilt_settle_seconds=0.01,
+        tilt_controller=ptz,
+        num_positions=4,
+        tilt_settle_seconds=0.0,
     )
 
-    res = servicer.CaptureAndUpload(
-        capture_pb2.CaptureRequest(scan_id="scan_yolo", step_index=3, row=1, col=3),
+    # Step 1: resets to 1, moves 1 -> 2, detects!
+    r1 = servicer.CaptureAndUpload(
+        capture_pb2.CaptureRequest(scan_id="scan_p", step_index=1, row=1, col=1),
         context=None,
     )
-    assert res.success is True
-    assert res.mushroom_detected is True
-    assert res.detection_count == 2
-    assert res.timed_out is False
-    assert tilt.moves == ["up", "up"]
-    assert ("mushroom-images", "scan_yolo/step03_r1_c3.jpg") in storage.objects
-    camera.stop()
+    assert r1.success is True
+    assert r1.mushroom_detected is True
+    assert r1.detection_count == 2
+    assert r1.timed_out is False
+    assert servicer.current_pos == 2
+    assert ptz.moves == [(1, None), (2, 1)]
 
-
-def test_capture_service_yolo_timeout_uploads_last_frame_and_continues() -> None:
-    camera = DryRunCaptureCamera()
-    camera.start()
-    storage = InMemoryObjectStorage()
-    detector = _SequenceDetector([0])
-    tilt = _RecordingTiltController()
-
-    servicer = CaptureServiceServicer(
-        camera=camera,
-        storage=storage,
-        default_bucket="mushroom-images",
-        detector=detector,
-        tilt_controller=tilt,
-        detect_timeout_seconds=0.15,
-        tilt_settle_seconds=0.04,
-    )
-
-    res = servicer.CaptureAndUpload(
-        capture_pb2.CaptureRequest(scan_id="scan_to", step_index=4, row=2, col=1),
+    # Step 2: starts from pos 2 -> visits [2, 1, 3], detects at pos 3!
+    ptz.moves.clear()
+    r2 = servicer.CaptureAndUpload(
+        capture_pb2.CaptureRequest(scan_id="scan_p", step_index=2, row=1, col=2),
         context=None,
     )
-    assert res.success is True
-    assert res.mushroom_detected is False
-    assert res.detection_count == 0
-    assert res.timed_out is True
-    assert len(tilt.moves) >= 1
-    assert ("mushroom-images", "scan_to/step04_r2_c1.jpg") in storage.objects
-    assert res.size_bytes > 0
+    assert r2.success is True
+    assert r2.mushroom_detected is True
+    assert r2.detection_count == 1
+    assert servicer.current_pos == 3
+    assert ptz.moves == [(1, 2), (3, 1)]
+
+    # Step 3: starts from pos 3 -> visits [3, 4, 2, 1], misses all 4 -> detected=False, uploads last!
+    ptz.moves.clear()
+    r3 = servicer.CaptureAndUpload(
+        capture_pb2.CaptureRequest(scan_id="scan_p", step_index=3, row=1, col=3),
+        context=None,
+    )
+    assert r3.success is True
+    assert r3.mushroom_detected is False
+    assert r3.detection_count == 0
+    assert r3.timed_out is False
+    assert servicer.current_pos == 1
+    assert ptz.moves == [(4, 3), (2, 4), (1, 2)]
+    assert ("mushroom-images", "scan_p/step03_r1_c3.jpg") in storage.objects
     camera.stop()
 
 
@@ -219,9 +234,6 @@ def test_filter_edge_detections_and_annotated_upload() -> None:
     kept, skipped = filter_edge_detections([edge_det, center_det], width=640, height=480, edge_margin_px=15)
     assert kept == [center_det]
     assert skipped == [edge_det]
-
-    import cv2
-    import numpy as np
 
     class _AnnotatingDetector(FrameMushroomDetector):
         @property

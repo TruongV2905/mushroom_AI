@@ -20,3 +20,4 @@ model_weights/
 *.onnx
 .DS_Store
 .agents/
+logs/
