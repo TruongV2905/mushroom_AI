@@ -1,0 +1,22 @@
+test_5mp_actual_dimensions (test_client.Tests.test_5mp_actual_dimensions) ... ok
+test_af_must_be_confirmed (test_client.Tests.test_af_must_be_confirmed) ... ok
+test_af_not_ready_recovery (test_client.Tests.test_af_not_ready_recovery) ... ok
+test_api_status (test_client.Tests.test_api_status) ... ok
+test_bad_roi (test_client.Tests.test_bad_roi) ... ok
+test_dark_and_bright (test_client.Tests.test_dark_and_bright) ... ok
+test_diagnostic_never_accepted (test_client.Tests.test_diagnostic_never_accepted) ... ok
+test_incomplete_http_body (test_client.Tests.test_incomplete_http_body) ... ok
+test_mismatch_jpeg_rejected (test_client.Tests.test_mismatch_jpeg_rejected) ... ok
+test_recover_503 (test_client.Tests.test_recover_503) ... ok
+test_reject_all (test_client.Tests.test_reject_all) ... ok
+test_retry_pass (test_client.Tests.test_retry_pass) ... ok
+test_sharp_vs_blur (test_client.Tests.test_sharp_vs_blur) ... ok
+test_truncated_dimensions (test_client.Tests.test_truncated_dimensions) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.878s
+
+OK
+PASS: JPEG header/dimensions/truncation and AF init/commands/errors (mock SCCB)
+PASS: firmware HTTP handlers and profile lifecycle (mock hardware); 5MP, strict AF, bad JPEG, invalid parameters, recovery
+PASS: main.cpp C++11 syntax against local mock interfaces (not an ESP32 build)
