@@ -52,6 +52,15 @@ section{border-top:1px solid #30473d;margin-top:18px;padding-top:10px}label{disp
 <button class="primary" onclick="preview()">Xem trực tiếp</button><button onclick="stopLive()">Dừng live</button><span id="fps">— FPS</span></div>
 <div class="bar"><label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="1" oninput="applyZoom()"><output id="zoomValue">1×</output></label>
 <button onclick="resetZoom()">Về 1×</button><small id="crop">—</small></div>
+<div class="bar">
+  <label>Xoay dọc (SG90 · IO25) <input id="tilt" type="range" min="0" max="180" step="5" value="90" oninput="el('tiltVal').textContent=this.value+'°'" onchange="setTilt(this.value)"><output id="tiltVal">90°</output></label>
+  <button type="button" onclick="setTilt(0)">0°</button>
+  <button type="button" onclick="setTilt(45)">45°</button>
+  <button type="button" onclick="setTilt(90)">90°</button>
+  <button type="button" onclick="setTilt(135)">135°</button>
+  <button type="button" onclick="setTilt(180)">180°</button>
+  <button type="button" onclick="releaseTilt()">Thả lực</button>
+</div>
 <div id="viewport" title="Bấm vào vùng nấm hoặc QR để chọn tâm zoom"><img id="cam" alt="Ảnh camera" draggable="false"></div>
 <div id="status" role="status">Sẵn sàng.</div>
 <div class="bar"><button onclick="action('/af')">AF một lần</button><button onclick="action('/af_continuous')">AF liên tục</button><button onclick="action('/af_off')">Khóa AF</button><button onclick="action('/recover',true)">Khởi tạo lại</button></div>
@@ -161,7 +170,23 @@ function shot(){run(async()=>{stopLocal();msg.textContent='Đang lấy nét và 
 dimensions(Number(r.headers.get('X-Image-Width')),Number(r.headers.get('X-Image-Height')));resetZoom();
 blobUrl=URL.createObjectURL(await r.blob());cam.src=blobUrl;dl.href=blobUrl;dl.hidden=false;msg.textContent=w+' × '+h+' | AF: '+r.headers.get('X-AF-State');})}
 function action(path,close=false){run(async()=>{if(close)stopLocal();msg.textContent='Đang xử lý...';msg.textContent=await(await call(path)).text();})}
+async function setTilt(angle){
+  const a=Math.max(0,Math.min(180,Math.round(Number(angle)||0)));
+  el('tilt').value=a;el('tiltVal').textContent=a+'°';
+  try{
+    msg.textContent='Đang xoay góc '+a+'°...';
+    const r=await(await call('/servo?angle='+a+'&hold=1')).json();
+    msg.textContent='Servo SG90 (GPIO '+r.pin+'): '+r.angle+'° (đang giữ góc)';
+  }catch(e){msg.textContent='Lỗi servo: '+e.message;}
+}
+async function releaseTilt(){
+  try{
+    await call('/servo?hold=0');
+    msg.textContent='Đã thả xung servo (nghỉ mô-tơ).';
+  }catch(e){msg.textContent='Lỗi thả servo: '+e.message;}
+}
 async function poll(){if(pollBusy||busy)return;pollBusy=true;const epoch=viewEpoch;try{const s=await(await call('/status','GET')).json();if(epoch!==viewEpoch||busy)return;
+if(typeof s.servo_angle==='number' && document.activeElement!==el('tilt')){el('tilt').value=s.servo_angle;el('tiltVal').textContent=s.servo_angle+'°';}
 if(live && (!s.preview || s.width!==w || s.height!==h)){stopLocal();msg.textContent='Camera đã chuyển mode. Mở live lại nếu cần.'}
 if(live){el('fps').textContent=Number(s.stream_fps||0).toFixed(1)+' FPS';}
 }catch(e){if(live)el('fps').textContent='Mất kết nối';}finally{pollBusy=false}}

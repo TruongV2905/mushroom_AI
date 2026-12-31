@@ -1,12 +1,14 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <DNSServer.h>
+#include <WiFiClient.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <atomic>
 #include <algorithm>
 #include <cstring>
 #include <lwip/sockets.h>
+#include <fcntl.h>
+#include <errno.h>
 #include "network_setup.h"
 #include "settings.h"
 
@@ -24,21 +26,26 @@ struct ScanItem {
 static Credentials saved{}, candidate{};
 static QueueHandle_t requests = nullptr;
 static SemaphoreHandle_t netMutex = nullptr;
-static DNSServer dnsServer;
 static Preferences prefs;
 
 static bool storageReady = false;
 static bool testing = false;
-static bool apActive = false;
 static bool mdnsActive = false;
-static bool apShutdownPending = false;
 static bool resetRequested = false;
+static bool onMasterAp = false;
+static bool fallbackMasterMode = false;
+static bool masterRegistered = false;
 
+static IPAddress cachedMasterIp(0, 0, 0, 0);
 static unsigned long joinStartedAt = 0;
 static unsigned long lastRetryAt = 0;
-static unsigned long apShutdownAt = 0;
 static unsigned long disconnectedSince = 0;
+static unsigned long lastApProbeAt = 0;
+static unsigned long lastRegisterAt = 0;
+static unsigned long lastMasterCheckAt = 0;
+static unsigned long lastHeartbeatAt = 0;
 static unsigned long buttonPressedSince = 0;
+static uint8_t masterMissedCount = 0;
 
 enum Result { Idle, Joining, Joined, Failed, StorageError };
 static std::atomic<int> result{Idle};
@@ -83,47 +90,40 @@ static bool extractJsonField(const char* json, const char* key, char* out, size_
     return true;
 }
 
-static bool viaAccessPoint(httpd_req_t* r) {
-    if (!apActive) return false;
-    sockaddr_storage addr{};
-    socklen_t size = sizeof(addr);
-    if (getsockname(httpd_req_to_sockfd(r), reinterpret_cast<sockaddr*>(&addr), &size) != 0) return false;
-    uint32_t ap = WiFi.softAPIP();
-    if (addr.ss_family == AF_INET)
-        return reinterpret_cast<const sockaddr_in*>(&addr)->sin_addr.s_addr == ap;
-    if (addr.ss_family == AF_INET6) {
-        const auto& ip = reinterpret_cast<const sockaddr_in6*>(&addr)->sin6_addr;
-        constexpr uint8_t mappedPrefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
-        return memcmp(ip.s6_addr, mappedPrefix, 12) == 0 && memcmp(ip.s6_addr + 12, &ap, 4) == 0;
-    }
-    return false;
-}
-
-static void startSetupAp() {
-    if (apActive) return;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.setSleep(false);
-    if (WiFi.softAP(AP_SSID, AP_PASS)) {
-        apActive = true;
-        apShutdownPending = false;
-        dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
-        dnsServer.start(53, "*", WiFi.softAPIP());
-        Serial.print("AP_URL:http://");
-        Serial.println(WiFi.softAPIP());
-    } else {
-        Serial.println("AP_START_FAILED");
-    }
-}
-
-static void stopSetupAp() {
-    if (!apActive) return;
-    dnsServer.stop();
-    WiFi.softAPdisconnect(true);
+static void connectToMasterAp() {
+    WiFi.disconnect(true, true);
+    delay(100);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
-    apActive = false;
-    apShutdownPending = false;
-    Serial.println("AP_STOPPED:STA_ONLY");
+    WiFi.config(
+        IPAddress(SLAVE_AP_IP[0], SLAVE_AP_IP[1], SLAVE_AP_IP[2], SLAVE_AP_IP[3]),
+        IPAddress(SLAVE_AP_GW[0], SLAVE_AP_GW[1], SLAVE_AP_GW[2], SLAVE_AP_GW[3]),
+        IPAddress(SLAVE_AP_MASK[0], SLAVE_AP_MASK[1], SLAVE_AP_MASK[2], SLAVE_AP_MASK[3])
+    );
+    WiFi.begin(MASTER_AP_SSID, MASTER_AP_PASS);
+    onMasterAp = true;
+    masterRegistered = false;
+    masterMissedCount = 0;
+    cachedMasterIp = IPAddress(0, 0, 0, 0);
+    lastRetryAt = millis();
+    Serial.printf("SLAVE_JOINING_MASTER:%s (static %u.%u.%u.%u)\n",
+                  MASTER_AP_SSID, SLAVE_AP_IP[0], SLAVE_AP_IP[1], SLAVE_AP_IP[2], SLAVE_AP_IP[3]);
+}
+
+static void connectToHomeWifi(const char* ssid, const char* pass, bool forceDhcpReset = true) {
+    WiFi.disconnect(false, false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    if (forceDhcpReset) {
+        // Must pass 0.0.0.0 (not INADDR_NONE / 255.255.255.255) so esp_netif restarts DHCPC!
+        WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+    }
+    WiFi.begin(ssid, (pass && pass[0]) ? pass : nullptr);
+    onMasterAp = false;
+    masterRegistered = false;
+    cachedMasterIp = IPAddress(0, 0, 0, 0);
+    lastRetryAt = millis();
+    Serial.printf("WIFI_CONNECTING:%s\n", ssid);
 }
 
 static void ensureMdns() {
@@ -142,60 +142,227 @@ static void stopMdns() {
     mdnsActive = false;
 }
 
-static void clearSavedWifiAndEnterAp() {
+static void clearSavedWifiAndJoinMaster() {
     if (storageReady) {
         prefs.remove("wifi");
     }
     memset(&saved, 0, sizeof(saved));
     memset(&candidate, 0, sizeof(candidate));
     testing = false;
-    apShutdownPending = false;
+    fallbackMasterMode = false;
     result = Idle;
     stopMdns();
-    WiFi.disconnect(false, true);
-    startSetupAp();
+    WiFi.disconnect(true, true);
+    // Give Master ~1.4s to shut down STA and bring up PhenoSenz-Chamber-01 AP
+    delay(1400);
+    connectToMasterAp();
     disconnectedSince = millis();
-    Serial.println("WIFI_RESET:SETUP_AP_READY");
+    Serial.println("WIFI_RESET:SLAVE_JOIN_MASTER");
+}
+
+static bool probeMasterHealth(const IPAddress& ip) {
+    WiFiClient client;
+    client.setTimeout(600);
+    if (!client.connect(ip, 80)) {
+        return false;
+    }
+    client.print("GET /api/v1/health HTTP/1.1\r\nHost: ");
+    client.print(ip.toString());
+    client.print("\r\nConnection: close\r\n\r\n");
+
+    const unsigned long deadline = millis() + 700;
+    String resp;
+    while (client.connected() && millis() < deadline) {
+        while (client.available()) {
+            resp += static_cast<char>(client.read());
+            if (resp.length() > 512) break;
+        }
+        if (resp.indexOf("\"CH01-") >= 0 || resp.indexOf("mushroom") >= 0) {
+            client.stop();
+            return true;
+        }
+        delay(5);
+    }
+    client.stop();
+    return resp.indexOf("\"CH01-") >= 0 || resp.indexOf("mushroom") >= 0;
+}
+
+static IPAddress findMasterIpOnLan() {
+    if (cachedMasterIp != IPAddress(0, 0, 0, 0) && probeMasterHealth(cachedMasterIp)) {
+        return cachedMasterIp;
+    }
+
+    IPAddress mdnsIp = MDNS.queryHost(MASTER_MDNS_HOST, 900);
+    if (mdnsIp != IPAddress(0, 0, 0, 0) && probeMasterHealth(mdnsIp)) {
+        cachedMasterIp = mdnsIp;
+        return mdnsIp;
+    }
+
+    const IPAddress myIp = WiFi.localIP();
+    const IPAddress mask = WiFi.subnetMask();
+    const uint32_t ipHost = ntohl(static_cast<uint32_t>(myIp));
+    uint32_t maskHost = ntohl(static_cast<uint32_t>(mask));
+    uint32_t hostCount = (~maskHost);
+    if (hostCount == 0 || hostCount > 254U) {
+        maskHost = 0xFFFFFF00U;
+        hostCount = 254U;
+    }
+    const uint32_t netBase = ipHost & maskHost;
+    const uint32_t selfHost = ipHost & (~maskHost);
+    const uint32_t maxHost = (hostCount > 1U) ? (hostCount - 1U) : 1U;
+
+    constexpr size_t BATCH_SIZE = 12;
+    uint32_t currentHost = 1;
+    while (currentHost <= maxHost) {
+        int fds[BATCH_SIZE];
+        IPAddress ips[BATCH_SIZE];
+        size_t active = 0;
+
+        for (; currentHost <= maxHost && active < BATCH_SIZE; ++currentHost) {
+            if (currentHost == selfHost) continue;
+            int fd = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (fd < 0) continue;
+            int flags = lwip_fcntl(fd, F_GETFL, 0);
+            lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(80);
+            addr.sin_addr.s_addr = htonl(netBase | currentHost);
+
+            int rc = lwip_connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            if (rc == 0 || errno == EINPROGRESS) {
+                fds[active] = fd;
+                ips[active] = IPAddress(addr.sin_addr.s_addr);
+                ++active;
+            } else {
+                lwip_close(fd);
+            }
+        }
+
+        if (active == 0) continue;
+
+        fd_set writeSet;
+        FD_ZERO(&writeSet);
+        int maxFd = -1;
+        for (size_t i = 0; i < active; ++i) {
+            FD_SET(fds[i], &writeSet);
+            if (fds[i] > maxFd) maxFd = fds[i];
+        }
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 320000;
+        lwip_select(maxFd + 1, nullptr, &writeSet, nullptr, &tv);
+
+        IPAddress openHosts[BATCH_SIZE];
+        size_t openCount = 0;
+        for (size_t i = 0; i < active; ++i) {
+            if (FD_ISSET(fds[i], &writeSet)) {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (lwip_getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                    openHosts[openCount++] = ips[i];
+                }
+            }
+            lwip_close(fds[i]);
+        }
+
+        for (size_t i = 0; i < openCount; ++i) {
+            if (probeMasterHealth(openHosts[i])) {
+                cachedMasterIp = openHosts[i];
+                return openHosts[i];
+            }
+        }
+    }
+    return IPAddress(0, 0, 0, 0);
+}
+
+static bool postRegisterToMaster(const IPAddress& masterIp) {
+    WiFiClient client;
+    client.setTimeout(1500);
+    if (!client.connect(masterIp, 80)) {
+        return false;
+    }
+    const String selfUrl = String("http://") + WiFi.localIP().toString();
+    const String body = String("{\"type\":\"cam\",\"url\":\"") + selfUrl + "\"}";
+
+    client.printf("POST /api/v1/provisioning/register-peer HTTP/1.1\r\n");
+    client.printf("Host: %s\r\n", masterIp.toString().c_str());
+    client.print("Content-Type: application/json\r\n");
+    client.printf("Content-Length: %u\r\n", static_cast<unsigned>(body.length()));
+    client.print("Connection: close\r\n\r\n");
+    client.print(body);
+
+    const unsigned long deadline = millis() + 1200;
+    String statusLine;
+    while (client.connected() && millis() < deadline) {
+        if (client.available()) {
+            statusLine = client.readStringUntil('\n');
+            break;
+        }
+        delay(10);
+    }
+    client.stop();
+    const bool ok = statusLine.indexOf("200") >= 0;
+    Serial.printf("MASTER_REGISTER:%s -> %s (ok=%d)\n", selfUrl.c_str(), masterIp.toString().c_str(), ok);
+    return ok;
+}
+
+static void attemptRegisterWithMaster() {
+    lastRegisterAt = millis();
+    IPAddress masterIp;
+    if (WiFi.SSID() == MASTER_AP_SSID) {
+        masterIp = IPAddress(SLAVE_AP_GW[0], SLAVE_AP_GW[1], SLAVE_AP_GW[2], SLAVE_AP_GW[3]);
+    } else {
+        masterIp = findMasterIpOnLan();
+    }
+    if (masterIp == IPAddress(0, 0, 0, 0)) {
+        return;
+    }
+    if (postRegisterToMaster(masterIp)) {
+        masterRegistered = true;
+    }
+}
+
+static bool scanHasMasterAp() {
+    int n = WiFi.scanNetworks(false, false, false, 120, 6, MASTER_AP_SSID);
+    bool found = (n > 0);
+    WiFi.scanDelete();
+    return found;
 }
 
 esp_err_t captivePortalHandler(httpd_req_t* r) {
-    if (viaAccessPoint(r)) {
-        httpd_resp_set_status(r, "302 Found");
-        httpd_resp_set_hdr(r, "Location", "http://192.168.4.1/");
-        httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-        return httpd_resp_send(r, nullptr, 0);
-    }
     httpd_resp_set_status(r, "204 No Content");
     return httpd_resp_send(r, nullptr, 0);
 }
 
+static bool hasValidStaIp() {
+    const uint32_t rawIp = static_cast<uint32_t>(WiFi.localIP());
+    return WiFi.status() == WL_CONNECTED && rawIp != 0U && rawIp != 0xFFFFFFFFU;
+}
+
 esp_err_t wifiStatusHandler(httpd_req_t* r) {
     const char* states[] = {"idle", "joining", "joined", "failed", "storage"};
-    bool connected = WiFi.status() == WL_CONNECTED && uint32_t(WiFi.localIP()) != 0;
+    bool connected = hasValidStaIp();
     String ip = connected ? WiFi.localIP().toString() : String("");
     String connSsid = connected ? WiFi.SSID() : String("");
 
     char savedEsc[70]{}, connEsc[70]{}, apSsidEsc[70]{};
     if (netMutex) xSemaphoreTake(netMutex, pdMS_TO_TICKS(500));
     jsonEscape(saved.ssid, savedEsc, sizeof(savedEsc));
-    bool apNow = apActive;
-    bool pendingOff = apShutdownPending;
-    unsigned long remainMs = (pendingOff && apShutdownAt > millis()) ? (apShutdownAt - millis()) : 0;
     if (netMutex) xSemaphoreGive(netMutex);
 
     jsonEscape(connSsid.c_str(), connEsc, sizeof(connEsc));
-    jsonEscape(AP_SSID, apSsidEsc, sizeof(apSsidEsc));
+    jsonEscape(MASTER_AP_SSID, apSsidEsc, sizeof(apSsidEsc));
 
     char response[512];
     snprintf(
         response,
         sizeof(response),
-        "{\"setup\":%s,\"ap_active\":%s,\"ap_ssid\":\"%s\",\"state\":\"%s\","
+        "{\"setup\":false,\"ap_active\":false,\"ap_ssid\":\"%s\",\"state\":\"%s\","
         "\"saved_ssid\":\"%s\",\"connected_ssid\":\"%s\",\"ip\":\"%s\","
         "\"hostname\":\"%s.local\",\"lan_url\":\"%s%s\","
-        "\"stream_url\":\"%s%s%s\",\"ap_off_in_ms\":%lu}",
-        viaAccessPoint(r) ? "true" : "false",
-        apNow ? "true" : "false",
+        "\"stream_url\":\"%s%s%s\",\"ap_off_in_ms\":0}",
         apSsidEsc,
         states[result.load()],
         savedEsc,
@@ -206,8 +373,7 @@ esp_err_t wifiStatusHandler(httpd_req_t* r) {
         ip.c_str(),
         connected ? "http://" : "",
         ip.c_str(),
-        connected ? ":81/stream" : "",
-        remainMs
+        connected ? ":81/stream" : ""
     );
     httpd_resp_set_type(r, "application/json");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
@@ -273,13 +439,6 @@ esp_err_t wifiScanHandler(httpd_req_t* r) {
 }
 
 esp_err_t wifiSetupHandler(httpd_req_t* r) {
-    char header[4]{};
-    if (!viaAccessPoint(r) ||
-        httpd_req_get_hdr_value_str(r, "X-Reishi-Setup", header, sizeof(header)) != ESP_OK ||
-        strcmp(header, "1") != 0) {
-        return httpd_resp_send_err(r, HTTPD_403_FORBIDDEN, "Connect to ReishiCam setup Wi-Fi first");
-    }
-
     uint8_t body[224]{};
     size_t n = r->content_len;
     if (n < 2 || n >= sizeof(body)) {
@@ -325,10 +484,19 @@ esp_err_t wifiSetupHandler(httpd_req_t* r) {
         memcpy(input.password, body + 1 + ssidLen, passLen);
     }
 
+    if (strcmp(input.ssid, MASTER_AP_SSID) == 0) {
+        resetRequested = true;
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+        return httpd_resp_sendstr(r, "{\"ok\":true,\"state\":\"master_ap\"}");
+    }
+
     if (!storageReady || !requests) {
         return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "Storage unavailable");
     }
-    if (result.exchange(Joining) != Joining) {
+    if (!testing) {
+        xQueueReset(requests);
+        result = Joining;
         if (xQueueSend(requests, &input, 0) == pdTRUE) {
             httpd_resp_set_type(r, "application/json");
             httpd_resp_set_hdr(r, "Cache-Control", "no-store");
@@ -341,15 +509,10 @@ esp_err_t wifiSetupHandler(httpd_req_t* r) {
 }
 
 esp_err_t wifiResetHandler(httpd_req_t* r) {
-    char header[4]{};
-    if (httpd_req_get_hdr_value_str(r, "X-Reishi-Setup", header, sizeof(header)) != ESP_OK ||
-        strcmp(header, "1") != 0) {
-        return httpd_resp_send_err(r, HTTPD_403_FORBIDDEN, "Missing X-Reishi-Setup header");
-    }
     resetRequested = true;
     httpd_resp_set_type(r, "application/json");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(r, "{\"ok\":true,\"ap_ssid\":\"ReishiCam-FINAL\",\"ap_url\":\"http://192.168.4.1\"}");
+    return httpd_resp_sendstr(r, "{\"ok\":true,\"master_ap\":\"PhenoSenz-Chamber-01\"}");
 }
 
 void setupNetwork() {
@@ -366,6 +529,9 @@ void setupNetwork() {
     }
     saved.ssid[32] = 0;
     saved.password[64] = 0;
+    if (strcmp(saved.ssid, MASTER_AP_SSID) == 0) {
+        memset(&saved, 0, sizeof(saved));
+    }
 
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
@@ -375,15 +541,10 @@ void setupNetwork() {
     lastRetryAt = millis();
 
     if (saved.ssid[0]) {
-        // Tapo-style boot: already provisioned -> connect directly to home Wi-Fi (AP stays OFF unless offline >= 45s).
-        WiFi.mode(WIFI_STA);
-        WiFi.setSleep(false);
-        WiFi.begin(saved.ssid, saved.password);
+        connectToHomeWifi(saved.ssid, saved.password, false);
         result = Joining;
-        Serial.printf("WIFI_CONNECTING:%s\n", saved.ssid);
     } else {
-        // Unprovisioned -> broadcast ReishiCam-FINAL Setup AP + Captive Portal immediately.
-        startSetupAp();
+        connectToMasterAp();
         result = Idle;
     }
 }
@@ -391,11 +552,6 @@ void setupNetwork() {
 void pollNetwork() {
     unsigned long now = millis();
 
-    if (apActive) {
-        dnsServer.processNextRequest();
-    }
-
-    // Physical GIO0 button held >= 5s resets Wi-Fi back to Setup AP mode (like Tapo reset button).
     if (digitalRead(PIN_WIFI_RESET_BTN) == LOW) {
         if (!buttonPressedSince) {
             buttonPressedSince = now;
@@ -409,22 +565,24 @@ void pollNetwork() {
 
     if (resetRequested) {
         resetRequested = false;
+        delay(120);
         if (netMutex) xSemaphoreTake(netMutex, portMAX_DELAY);
-        clearSavedWifiAndEnterAp();
+        clearSavedWifiAndJoinMaster();
         if (netMutex) xSemaphoreGive(netMutex);
         return;
     }
 
     if (requests && xQueueReceive(requests, &candidate, 0) == pdTRUE) {
-        if (!apActive) startSetupAp();
-        apShutdownPending = false;
-        WiFi.disconnect(false, false);
-        WiFi.begin(candidate.ssid, candidate.password);
-        joinStartedAt = now;
+        delay(150);
+        fallbackMasterMode = false;
+        disconnectedSince = now;
+        connectToHomeWifi(candidate.ssid, candidate.password);
+        joinStartedAt = millis();
         testing = true;
+        return;
     }
 
-    bool connected = WiFi.status() == WL_CONNECTED && uint32_t(WiFi.localIP()) != 0;
+    bool connected = hasValidStaIp();
 
     if (testing) {
         if (connected && WiFi.SSID() == candidate.ssid) {
@@ -432,63 +590,93 @@ void pollNetwork() {
             if (prefs.putBytes("wifi", &candidate, sizeof(candidate)) == sizeof(candidate)) {
                 saved = candidate;
                 result = Joined;
-                apShutdownPending = apActive;
-                apShutdownAt = now + AP_SHUTDOWN_GRACE_MS;
             } else {
                 result = StorageError;
             }
             if (netMutex) xSemaphoreGive(netMutex);
             ensureMdns();
             testing = false;
+            masterRegistered = false;
+            lastRegisterAt = 0;
             memset(&candidate, 0, sizeof(candidate));
             lastRetryAt = now;
         } else if (now - joinStartedAt >= WIFI_JOIN_TIMEOUT_MS) {
             result = Failed;
             testing = false;
             memset(&candidate, 0, sizeof(candidate));
-            WiFi.disconnect(false, false);
             if (saved.ssid[0]) {
-                WiFi.begin(saved.ssid, saved.password);
+                connectToHomeWifi(saved.ssid, saved.password);
+            } else {
+                connectToMasterAp();
             }
-            lastRetryAt = now;
         }
         return;
     }
 
     if (connected) {
         disconnectedSince = 0;
-        if (result.load() == Joining || result.load() == Idle) {
-            result = Joined;
+        const bool connectedToMaster = (WiFi.SSID() == MASTER_AP_SSID);
+        if (connectedToMaster) {
+            stopMdns();
+        } else {
+            fallbackMasterMode = false;
+            if (result.load() == Joining || result.load() == Idle) {
+                result = Joined;
+            }
+            ensureMdns();
         }
-        ensureMdns();
-
-        // If AP was turned on (either for onboarding or offline fallback), schedule/execute clean AP shutdown!
-        if (apActive && !apShutdownPending) {
-            apShutdownPending = true;
-            apShutdownAt = now + AP_SHUTDOWN_GRACE_MS;
+        if (!masterRegistered && (lastRegisterAt == 0 || (now - lastRegisterAt) >= MASTER_REGISTER_RETRY_MS)) {
+            attemptRegisterWithMaster();
+        } else if (connectedToMaster && (now - lastRegisterAt) >= 25000) {
+            attemptRegisterWithMaster();
         }
-        if (apActive && apShutdownPending && static_cast<long>(now - apShutdownAt) >= 0) {
-            if (netMutex) xSemaphoreTake(netMutex, portMAX_DELAY);
-            stopSetupAp();
-            if (netMutex) xSemaphoreGive(netMutex);
+        // If already on home/4G Wi-Fi and Master goes offline (e.g. D33 reset), follow Master back to AP
+        if (!connectedToMaster && cachedMasterIp != IPAddress(0, 0, 0, 0) &&
+            (now - lastMasterCheckAt) >= 10000) {
+            lastMasterCheckAt = now;
+            if (probeMasterHealth(cachedMasterIp)) {
+                masterMissedCount = 0;
+            } else {
+                ++masterMissedCount;
+                if (masterMissedCount >= 2 && scanHasMasterAp()) {
+                    Serial.println("MASTER_LOST_FOLLOWING_AP:PhenoSenz-Chamber-01");
+                    fallbackMasterMode = true;
+                    disconnectedSince = now;
+                    connectToMasterAp();
+                    return;
+                }
+            }
         }
     } else {
         stopMdns();
+        masterRegistered = false;
+        masterMissedCount = 0;
         if (!disconnectedSince) disconnectedSince = now;
-        apShutdownPending = false;
 
-        // If home Wi-Fi stays unreachable for >= 45s, automatically re-open Setup AP so user can reconfigure!
-        if (saved.ssid[0] && !apActive && (now - disconnectedSince >= WIFI_OFFLINE_FALLBACK_MS)) {
-            Serial.println("WIFI_OFFLINE_FALLBACK:STARTING_AP");
-            if (netMutex) xSemaphoreTake(netMutex, portMAX_DELAY);
-            startSetupAp();
-            if (netMutex) xSemaphoreGive(netMutex);
-        }
-
-        if (saved.ssid[0] && (now - lastRetryAt >= WIFI_RETRY_MS)) {
-            WiFi.disconnect(false, false);
-            WiFi.begin(saved.ssid, saved.password);
-            lastRetryAt = now;
+        if (!saved.ssid[0]) {
+            if (now - lastRetryAt >= 5000) {
+                connectToMasterAp();
+            }
+        } else if (fallbackMasterMode) {
+            if (now - disconnectedSince >= 8000) {
+                fallbackMasterMode = false;
+                disconnectedSince = now;
+                connectToHomeWifi(saved.ssid, saved.password);
+            }
+        } else {
+            if ((now - disconnectedSince >= WIFI_OFFLINE_FALLBACK_MS) &&
+                (lastApProbeAt == 0 || (now - lastApProbeAt) >= 15000)) {
+                lastApProbeAt = now;
+                if (scanHasMasterAp()) {
+                    fallbackMasterMode = true;
+                    disconnectedSince = now;
+                    connectToMasterAp();
+                    return;
+                }
+            }
+            if (now - lastRetryAt >= WIFI_RETRY_MS) {
+                connectToHomeWifi(saved.ssid, saved.password);
+            }
         }
     }
 
@@ -498,4 +686,14 @@ void pollNetwork() {
         Serial.println(WiFi.localIP());
     }
     wasConnected = connected;
+
+    if (now - lastHeartbeatAt >= 5000) {
+        lastHeartbeatAt = now;
+        Serial.printf("[CAM-NET] connected=%d ssid=%s saved=%s ip=%s reg=%d\n",
+                      connected ? 1 : 0,
+                      connected ? WiFi.SSID().c_str() : "-",
+                      saved.ssid[0] ? saved.ssid : "-",
+                      connected ? WiFi.localIP().toString().c_str() : "0.0.0.0",
+                      masterRegistered ? 1 : 0);
+    }
 }

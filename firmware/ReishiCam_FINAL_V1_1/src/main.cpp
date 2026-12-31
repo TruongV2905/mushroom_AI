@@ -3,6 +3,7 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include "esp_jpg_decode.h"
+#include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "settings.h"
@@ -55,7 +56,82 @@ static void markStreamFrame() {
     if(dt>=1000) {streamFps=1000.0f*fpsPeriodFrames/dt;fpsPeriodFrames=0;fpsPeriodStart=lastStreamFrame;}
 }
 static SemaphoreHandle_t cameraMutex=nullptr;
+static SemaphoreHandle_t servoMutex=nullptr;
 static httpd_handle_t httpServer=nullptr, streamServer=nullptr;
+static int servoAngle=SERVO_DEFAULT_ANGLE;
+static bool servoHolding=false;
+static bool servoAttached=false;
+
+static constexpr ledc_mode_t SERVO_LEDC_MODE = LEDC_LOW_SPEED_MODE;
+static constexpr ledc_timer_t SERVO_LEDC_TIMER = LEDC_TIMER_2;
+static constexpr ledc_channel_t SERVO_LEDC_CHANNEL = LEDC_CHANNEL_2;
+
+static uint32_t angleToDuty(int angle) {
+    if (angle < 0) angle = 0;
+    if (angle > 180) angle = 180;
+    uint32_t pulseUs = static_cast<uint32_t>(SERVO_MIN_US) +
+                       (static_cast<uint32_t>(angle) * static_cast<uint32_t>(SERVO_MAX_US - SERVO_MIN_US)) / 180UL;
+    // 14-bit resolution (16384 ticks) at 50 Hz (20000 us period)
+    return (pulseUs * 16384UL) / 20000UL;
+}
+
+static void initServo() {
+    servoMutex = xSemaphoreCreateMutex();
+    ledc_timer_config_t tcfg = {};
+    tcfg.speed_mode = SERVO_LEDC_MODE;
+    tcfg.duty_resolution = LEDC_TIMER_14_BIT;
+    tcfg.timer_num = SERVO_LEDC_TIMER;
+    tcfg.freq_hz = 50;
+    tcfg.clk_cfg = LEDC_AUTO_CLK;
+    if (ledc_timer_config(&tcfg) != ESP_OK) {
+        Serial.println("SERVO_TIMER_FAILED");
+        return;
+    }
+    ledc_channel_config_t ccfg = {};
+    ccfg.gpio_num = PIN_SERVO_TILT;
+    ccfg.speed_mode = SERVO_LEDC_MODE;
+    ccfg.channel = SERVO_LEDC_CHANNEL;
+    ccfg.intr_type = LEDC_INTR_DISABLE;
+    ccfg.timer_sel = SERVO_LEDC_TIMER;
+    ccfg.duty = 0;
+    ccfg.hpoint = 0;
+    if (ledc_channel_config(&ccfg) != ESP_OK) {
+        Serial.println("SERVO_CHANNEL_FAILED");
+        return;
+    }
+    servoAttached = true;
+    Serial.printf("SERVO_READY:GPIO%d (LEDC_TIMER_2 50Hz)\n", PIN_SERVO_TILT);
+}
+
+static bool moveServoSmooth(int targetAngle, bool hold) {
+    if (!servoAttached || !servoMutex) return false;
+    if (targetAngle < 0) targetAngle = 0;
+    if (targetAngle > 180) targetAngle = 180;
+    if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(3000)) != pdTRUE) return false;
+
+    int cur = servoAngle;
+    const int step = (targetAngle >= cur) ? 3 : -3;
+    while (cur != targetAngle) {
+        if ((step > 0 && cur + step >= targetAngle) || (step < 0 && cur + step <= targetAngle)) {
+            cur = targetAngle;
+        } else {
+            cur += step;
+        }
+        ledc_set_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, angleToDuty(cur));
+        ledc_update_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL);
+        delay(18);
+    }
+    servoAngle = targetAngle;
+    servoHolding = hold;
+    if (!hold) {
+        delay(140);
+        ledc_set_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, 0);
+        ledc_update_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL);
+    }
+    xSemaphoreGive(servoMutex);
+    Serial.printf("SERVO_MOVE:angle=%d hold=%d\n", servoAngle, servoHolding ? 1 : 0);
+    return true;
+}
 
 
 class Guard {
@@ -271,25 +347,72 @@ static esp_err_t indexHandler(httpd_req_t* r) {
     return httpd_resp_send(r,INDEX_HTML,strlen(INDEX_HTML));
 }
 static esp_err_t statusHandler(httpd_req_t* r) {
-    char json[850];
+    char json[920];
     {
         Guard g(1500); if(!g)return busy(r);
         snprintf(json,sizeof(json),
-            "{\"version\":\"1.1.0-final\",\"camera_ready\":%s,\"mode\":\"%s\",\"width\":%u,\"height\":%u,"
+            "{\"version\":\"1.2.3-slave\",\"camera_ready\":%s,\"mode\":\"%s\",\"width\":%u,\"height\":%u,"
             "\"quality\":%d,\"af_ready\":%s,\"af_state\":\"%s\",\"af_status_register\":%d,"
             "\"continuous_af\":%s,\"good_frames\":%u,\"bad_frames\":%u,\"psram_bytes\":%lu,"
             "\"free_psram_bytes\":%lu,\"wifi_station_connected\":%s,\"last_error\":\"%s\","
-            "\"preview\":%s,\"stream_frames\":%u,\"stream_fps\":%.2f}",
+            "\"preview\":%s,\"stream_frames\":%u,\"stream_fps\":%.2f,"
+            "\"servo_pin\":%d,\"servo_angle\":%d,\"servo_hold\":%s}",
             cameraReady?"true":"false",active.name,active.width,active.height,active.quality,
             af.ready()?"true":"false",lastAf,af.ready()?af.status():-1,continuous?"true":"false",
             goodFrames,badFrames,(unsigned long)ESP.getPsramSize(),(unsigned long)ESP.getFreePsram(),
             WiFi.status()==WL_CONNECTED?"true":"false",lastError,
             active.preview?"true":"false",streamFrames,
-            (lastStreamFrame && millis()-lastStreamFrame<3000)?double(streamFps):0.0);
+            (lastStreamFrame && millis()-lastStreamFrame<3000)?double(streamFps):0.0,
+            PIN_SERVO_TILT,servoAngle,servoHolding?"true":"false");
     }
     httpd_resp_set_type(r,"application/json");
     httpd_resp_set_hdr(r,"Cache-Control","no-store");
     return httpd_resp_sendstr(r,json);
+}
+static esp_err_t servoGetHandler(httpd_req_t* r) {
+    char json[192];
+    snprintf(json, sizeof(json),
+        "{\"ok\":true,\"ready\":%s,\"pin\":%d,\"angle\":%d,\"hold\":%s,\"min_angle\":0,\"max_angle\":180}",
+        servoAttached ? "true" : "false",
+        PIN_SERVO_TILT,
+        servoAngle,
+        servoHolding ? "true" : "false");
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(r, json);
+}
+static esp_err_t servoPostHandler(httpd_req_t* r) {
+    char val[16] = {};
+    int angle = servoAngle;
+    int hold = 1;
+    int qa = query(r, "angle", val, sizeof(val));
+    if (qa == 1) {
+        if (!parseInt(val, 0, 180, angle)) return bad(r);
+    }
+    int qh = query(r, "hold", val, sizeof(val));
+    if (qh < 0 || (qh == 1 && !parseInt(val, 0, 1, hold))) return bad(r);
+    if (qa != 1 && qh != 1) return bad(r);
+
+    if (qa != 1 && hold == 0) {
+        if (!servoAttached || !servoMutex) return reply(r, "503 Service Unavailable", "SERVO_NOT_READY");
+        if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(1500)) != pdTRUE) return busy(r);
+        ledc_set_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL, 0);
+        ledc_update_duty(SERVO_LEDC_MODE, SERVO_LEDC_CHANNEL);
+        servoHolding = false;
+        xSemaphoreGive(servoMutex);
+    } else if (!moveServoSmooth(angle, hold == 1)) {
+        return reply(r, "503 Service Unavailable", "SERVO_BUSY");
+    }
+
+    char json[192];
+    snprintf(json, sizeof(json),
+        "{\"ok\":true,\"pin\":%d,\"angle\":%d,\"hold\":%s}",
+        PIN_SERVO_TILT,
+        servoAngle,
+        servoHolding ? "true" : "false");
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(r, json);
 }
 static esp_err_t modeHandler(httpd_req_t* r) {
     char value[20]={};
@@ -455,6 +578,7 @@ static void startServers() {
         {"/status",HTTP_GET,statusHandler,nullptr},
         {"/wifi",HTTP_GET,wifiStatusHandler,nullptr},
         {"/wifi",HTTP_POST,wifiSetupHandler,nullptr},
+        {"/api/v1/wifi",HTTP_POST,wifiSetupHandler,nullptr},
         {"/wifi/scan",HTTP_GET,wifiScanHandler,nullptr},
         {"/wifi/reset",HTTP_POST,wifiResetHandler,nullptr},
         {"/generate_204",HTTP_GET,captivePortalHandler,nullptr},
@@ -470,6 +594,8 @@ static void startServers() {
         {"/af_off",HTTP_POST,pauseHandler,nullptr},
         {"/control",HTTP_POST,controlHandler,nullptr},
         {"/recover",HTTP_POST,recoveryHandler,nullptr},
+        {"/servo",HTTP_GET,servoGetHandler,nullptr},
+        {"/servo",HTTP_POST,servoPostHandler,nullptr},
     };
     if(httpd_start(&httpServer,&c)==ESP_OK){
         for(auto& route:routes) if(httpd_register_uri_handler(httpServer,&route)!=ESP_OK)
@@ -484,11 +610,12 @@ static void startServers() {
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println("REISHICAM_FINAL_1.1.0");
+    Serial.println("REISHICAM_SLAVE_1.2.3");
     cameraMutex=xSemaphoreCreateMutex();
     if(!cameraMutex){Serial.println("MUTEX_ALLOC_FAILED");return;}
-    setupNetwork();
+    initServo();
     {Guard g;if(g)initCamera(PREVIEW);}
+    setupNetwork();
     // Status and recovery remain accessible even if camera initialization fails.
     startServers();
 }
